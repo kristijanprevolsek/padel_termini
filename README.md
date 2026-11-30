@@ -2,7 +2,7 @@
 
 Obavijest na mobitel o **novim** slobodnim **double** terenima (90 min) u **Padel Embassyju**:
 radnim danom s početkom **17–21 h**, vikendom **9–12 h**, za sljedećih 7 dana. Provjera ide
-svakih 10 minuta i u 8:00, kad se otvori novi dan.
+radnim danom svakih 5 minuta, vikendom svakih 10, i u 8:00, kad se otvori novi dan.
 
 Program na tvom računalu otvori javnu stranicu kluba
 (<https://playtomic.com/clubs/padel-embassy>) u pregledniku Edge, strelicom prođe kroz
@@ -83,10 +83,13 @@ $py  = Join-Path (Split-Path (python -c "import sys; print(sys.executable)")) py
 $dir = $PWD.Path
 $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -WakeToRun -ExecutionTimeLimit (New-TimeSpan -Minutes 20) -MultipleInstances IgnoreNew
 
-# svakih 10 minuta
+# radnim danom svakih 5 minuta, vikendom svakih 10 (od 7 do 23 h)
 $a1 = New-ScheduledTaskAction -Execute $py -Argument "padel_obavijest.py --watch --log zapis.txt" -WorkingDirectory $dir
-$t1 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 10)
-Register-ScheduledTask -TaskName "Padel provjera" -Action $a1 -Trigger $t1 -Settings $set -Force
+$tw = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At "07:00"
+$tw.Repetition = (New-ScheduledTaskTrigger -Once -At "07:00" -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Hours 16)).Repetition
+$te = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Saturday,Sunday -At "07:00"
+$te.Repetition = (New-ScheduledTaskTrigger -Once -At "07:00" -RepetitionInterval (New-TimeSpan -Minutes 10) -RepetitionDuration (New-TimeSpan -Hours 16)).Repetition
+Register-ScheduledTask -TaskName "Padel provjera" -Action $a1 -Trigger $tw,$te -Settings $set -Force
 
 # svaki dan u 7:58 – čeka točno 8:00, kad se otvori novi dan
 $a2 = New-ScheduledTaskAction -Execute $py -Argument "padel_obavijest.py --watch --log zapis.txt --start-at 08:00" -WorkingDirectory $dir
