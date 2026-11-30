@@ -31,7 +31,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlparse
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -57,7 +57,8 @@ CONFIG_FILE = HERE / "postavke.json"
 STATE_FILE = HERE / "stanje.json"     # termini javljeni u prethodnoj provjeri
 LOCK_FILE = HERE / "provjera.lock"    # sprječava dvije provjere istovremeno
 NIGHT = (23, 7)                       # noću (23–7 h) se ne provjerava
-ERROR_PAUSE_HOURS = 2                 # greške javljaj najviše jednom u ovoliko sati
+FAIL_NOTIFY_AFTER = 3                 # grešku javi tek nakon ovoliko neuspjelih provjera zaredom
+REAPPEAR_HOURS = 3                    # termin koji nestane pa se vrati unutar ovoliko sati nije "nov"
 DEBUG_DIR = HERE / "debug"
 DAY_NAMES = ["pon", "uto", "sri", "čet", "pet", "sub", "ned"]
 
@@ -249,7 +250,15 @@ def click_next_day(page) -> str | None:
     """Klikni strelicu za sljedeći dan; vrati natpis datuma nakon klika."""
     if page.evaluate(DATE_LABEL_JS) is None or not page.locator("[data-padel-next='1']").count():
         return None
-    page.locator("[data-padel-next='1']").first.click()
+    arrow = page.locator("[data-padel-next='1']").first
+    try:
+        arrow.click(timeout=10000)
+    except Exception:
+        # strelicu je nešto prekrilo (npr. banner kolačića) – makni ga i klikni ponovno
+        accept_cookies(page)
+        page.keyboard.press("Escape")
+        page.evaluate(DATE_LABEL_JS)
+        page.locator("[data-padel-next='1']").first.click(timeout=10000, force=True)
     try:
         page.wait_for_load_state("networkidle", timeout=15000)
     except Exception:
@@ -258,10 +267,14 @@ def click_next_day(page) -> str | None:
     return page.evaluate(DATE_LABEL_JS)
 
 
-def read_page(target: date, show: bool, debug: bool, headless: bool = False) -> tuple[list[dict], dict, str]:
+def read_page(target: date, show: bool, debug: bool,
+              headless: bool = False) -> tuple[list[dict], dict, str, set[str]]:
+    """Vrati (zapisi o terminima, tereni, prikazani dan, datumi za koje je stranica dobila
+    odgovor – i kad je prazan, npr. navečer za danas ili prije 8:00 za dan +7)."""
     from playwright.sync_api import sync_playwright
 
     responses: list[tuple[str, object]] = []
+    fetched: set[str] = set()
 
     def on_response(resp):
         if debug and "availability" in resp.url:
@@ -269,7 +282,10 @@ def read_page(target: date, show: bool, debug: bool, headless: bool = False) -> 
         if "json" not in resp.headers.get("content-type", ""):
             return
         try:
-            responses.append((resp.url, resp.json()))
+            data = resp.json()
+            responses.append((resp.url, data))
+            if "availability" in resp.url and resp.ok:
+                fetched.update(parse_qs(urlparse(resp.url).query).get("date", []))
         except Exception:
             pass
 
@@ -290,7 +306,11 @@ def read_page(target: date, show: bool, debug: bool, headless: bool = False) -> 
 
         clicks = (target - datetime.now(TZ).date()).days
         for _ in range(max(clicks, 0)):
-            label = click_next_day(page)
+            try:
+                label = click_next_day(page)
+            except Exception as exc:  # zadrži dane koji su već pročitani
+                print(f"Pomicanje na sljedeći dan nije uspjelo: {str(exc).splitlines()[0]}")
+                break
             if label is None:
                 print("Ne mogu pronaći strelicu za sljedeći dan.")
                 if debug:
@@ -316,7 +336,8 @@ def read_page(target: date, show: bool, debug: bool, headless: bool = False) -> 
         if debug:
             days = sorted({str(e.get("start_date", "?"))[:10] for e in found})
             print(f"  JSON {url[:110]} -> termina: {len(found)} {days if found else ''}")
-    return entries, courts_from_html(html), label or ""
+    fetched |= {str(e.get("start_date", ""))[:10] for e in entries}
+    return entries, courts_from_html(html), label or "", fetched
 
 
 # --- glavni dio ------------------------------------------------------------------------
@@ -397,13 +418,33 @@ def acquire_lock() -> bool:
     return False
 
 
-def notify_error(topic: str | None, state: dict, message: str) -> None:
-    last = state.get("last_error_notified", 0)
-    if time.time() - last >= ERROR_PAUSE_HOURS * 3600:
-        notify(topic, "❌ Padel – greška", message, high=True)
-        state["last_error_notified"] = time.time()
-    else:
-        print(f"Greška (obavijest već poslana nedavno): {message}")
+def wait_for_internet(seconds: int = 90) -> bool:
+    """Nakon buđenja iz sleepa ili prekida Wi-Fija pričekaj da mreža proradi."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            requests.head("https://playtomic.com", timeout=5)
+            return True
+        except requests.RequestException:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(10)
+
+
+def is_network_error(exc: Exception) -> bool:
+    return "net::ERR_" in str(exc) or isinstance(exc, requests.RequestException)
+
+
+def record_failure(topic: str | None, state: dict, message: str) -> None:
+    """Grešku javi tek kad se ponovi FAIL_NOTIFY_AFTER puta zaredom (jednom, dok ne proradi)."""
+    state["failures"] = state.get("failures", 0) + 1
+    print(f"Neuspjela provjera {state['failures']}. zaredom: {message}")
+    if state["failures"] == FAIL_NOTIFY_AFTER:
+        try:
+            notify(topic, "❌ Padel – greška",
+                   f"Zadnjih {FAIL_NOTIFY_AFTER} provjera nije uspjelo.\n{message}", high=True)
+        except Exception as exc:
+            print(f"Ni obavijest o grešci nije poslana: {exc}")
     save_state(state)
 
 
@@ -424,56 +465,90 @@ def watch(args, topic: str | None) -> int:
 def _watch(args, topic: str | None) -> int:
     if args.start_at:
         wait_until(args.start_at)
+    state = load_state()
+    if not wait_for_internet():
+        print("Nema interneta – preskačem provjeru.")
+        return 0
+
     now = datetime.now(TZ)
     today = now.date()
     last = today + timedelta(days=args.days_ahead)
     days = [today + timedelta(days=i) for i in range(args.days_ahead + 1)]
     days = [d for d in days if args.any or d.weekday() in WINDOWS]
-    state = load_state()
 
     deadline = time.monotonic() + args.retry_minutes * 60
-    try:
-        while True:
-            entries, courts, label = read_page(last, args.show, args.debug, args.headless)
-            loaded = {str(e.get("start_date", ""))[:10] for e in entries}
-            have = [d for d in days if d.isoformat() in loaded]
-            # u 8:00 pričekaj da se otvori zadnji dan
-            if not args.start_at or (days and days[-1] in have) or time.monotonic() >= deadline:
-                break
-            print("Novi dan još nije otvoren – pokušavam ponovno za 20 s.")
-            time.sleep(20)
-    except Exception as exc:
-        notify_error(topic, state, f"Program nije uspio pročitati stranicu: {exc}")
-        raise
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            entries, courts, label, fetched = read_page(last, args.show, args.debug, args.headless)
+            error = None
+        except Exception as exc:
+            if is_network_error(exc):
+                print(f"Mreža je pala tijekom provjere – preskačem ({str(exc).splitlines()[0]}).")
+                return 0
+            entries, courts, label, fetched = [], {}, "", set()
+            error = f"Program nije uspio pročitati stranicu: {str(exc).splitlines()[0]}"
+        have = [d for d in days if d.isoformat() in fetched]
+        with_slots = {str(e.get("start_date", ""))[:10] for e in entries}
+        if not have and attempts < 2:  # jedan ponovni pokušaj prije nego što se računa kao greška
+            print("Nisam dobio podatke – pokušavam ponovno za 30 s.")
+            time.sleep(30)
+            continue
+        # u 8:00 pričekaj da se otvori zadnji dan
+        if (not args.start_at or not days or days[-1].isoformat() in with_slots
+                or time.monotonic() >= deadline):
+            break
+        print("Novi dan još nije otvoren – pokušavam ponovno za 20 s.")
+        time.sleep(20)
 
     if not have:
-        notify_error(topic, state, f"Nisam uspio pročitati termine (prikazano: {label}). "
-                                   "Pokreni s --show --debug.")
+        record_failure(topic, state, error or f"Nisam uspio pročitati termine (prikazano: {label}).")
         return 1
 
-    prev = state.get("slots", {})
-    current = {k: v for k, v in prev.items() if k >= today.isoformat()}
+    # seen: {"datum|HH:MM|teren": zadnji put viđen (unix vrijeme)}
+    seen: dict[str, float] = state.get("seen", {})
+    if not seen and "slots" in state:  # prijelaz sa starog oblika stanja – bez ponovnog javljanja
+        seen = {f"{d}|{k}": time.time() for d, ks in state["slots"].items() for k in ks}
+    ts = time.time()
+    present: list[str] = []
     new_slots: list[Slot] = []
     for d in have:
         slots = slots_for_day(entries, courts, d, args.any)
         if d == today:  # termini koji su već počeli
             slots = [s for s in slots if s.start > now.strftime("%H:%M")]
-        old = set(prev.get(d.isoformat(), []))
-        new = [s for s in slots if f"{s.start}|{s.court}" not in old]
-        current[d.isoformat()] = sorted(f"{s.start}|{s.court}" for s in slots)
+        new = []
+        for s in slots:
+            key = f"{d.isoformat()}|{s.start}|{s.court}"
+            present.append(key)
+            if ts - seen.get(key, 0) > REAPPEAR_HOURS * 3600:
+                new.append(s)
         print(f"{fmt_day(d)}: slobodno {len(slots)}, novo {len(new)}")
         new_slots += new
-    state["slots"] = current
-    state.pop("last_error_notified", None)  # sve radi – sljedeća greška se opet javlja odmah
-    save_state(state)
-
     missing = [fmt_day(d) for d in days if d not in have]
     if missing:
         print(f"Nema podataka za: {', '.join(missing)}")
+
+    sent = True
     if new_slots:
-        notify_slots(topic, f"🆕 Padel – novi termini ({DURATION} min)", new_slots)
+        try:
+            notify_slots(topic, f"🆕 Padel – novi termini ({DURATION} min)", new_slots)
+        except Exception as exc:  # termini ostaju "novi" pa se javljaju u idućoj provjeri
+            print(f"Obavijest nije poslana, pokušat ću u idućoj provjeri: {exc}")
+            sent = False
     else:
         print("Nema novih termina.")
+
+    new_keys = {f"{s.start_utc.astimezone(TZ).date().isoformat()}|{s.start}|{s.court}"
+                for s in new_slots}
+    for key in present:
+        if sent or key not in new_keys:
+            seen[key] = ts
+    state["seen"] = {k: v for k, v in seen.items() if k[:10] >= today.isoformat()}
+    state.pop("slots", None)
+    state.pop("last_error_notified", None)
+    state["failures"] = 0
+    save_state(state)
     return 0
 
 
@@ -531,7 +606,7 @@ def main() -> int:
     deadline = time.monotonic() + args.retry_minutes * 60
     try:
         while True:
-            entries, courts, label = read_page(target, args.show, args.debug, args.headless)
+            entries, courts, label, _ = read_page(target, args.show, args.debug, args.headless)
             day_entries = [e for e in entries if str(e.get("start_date", ""))[:10] == target.isoformat()]
             if day_entries or time.monotonic() >= deadline:
                 break

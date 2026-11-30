@@ -71,7 +71,9 @@ obavijesti otvara aplikaciju ntfy.
 Program pamti što ti je već javio (`stanje.json`) i šalje obavijest **samo za nove slobodne
 termine**: kad se otvori novi dan ili kad netko otkaže. Svaka provjera gleda sve dane od danas
 do 7 dana unaprijed: **radne dane s početkom 17–21 h, vikende 9–12 h**. Noću (23–7 h) ne
-provjerava, a greške javlja najviše jednom u 2 sata.
+provjerava. Kad nema interneta (npr. odmah nakon buđenja iz sleepa), pričeka do 90 s i
+inače tiho preskoči provjeru. Grešku javlja tek kad 3 provjere zaredom ne uspiju. Termin koji
+nestane pa se vrati unutar 3 sata ne javlja ponovno.
 
 U PowerShellu, **u folderu projekta**, zalijepi cijeli blok. Napravi dva zadatka koja pokreću
 `pythonw.exe` (Python bez prozora); ispis ide u `zapis.txt`:
