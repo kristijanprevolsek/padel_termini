@@ -59,6 +59,7 @@ LOCK_FILE = HERE / "provjera.lock"    # sprječava dvije provjere istovremeno
 NIGHT = (23, 7)                       # noću (23–7 h) se ne provjerava
 FAIL_NOTIFY_AFTER = 3                 # grešku javi tek nakon ovoliko neuspjelih provjera zaredom
 REAPPEAR_HOURS = 3                    # termin koji nestane pa se vrati unutar ovoliko sati nije "nov"
+PRIORITY_REAPPEAR_MIN = 30            # isto, za prioritetnu provjeru (--date)
 DEBUG_DIR = HERE / "debug"
 DAY_NAMES = ["pon", "uto", "sri", "čet", "pet", "sub", "ned"]
 
@@ -90,7 +91,7 @@ def load_config() -> dict:
 
 
 def notify(topic: str | None, title: str, message: str, high: bool = False,
-           buttons: list[tuple[str, str]] | None = None) -> None:
+           buttons: list[tuple[str, str]] | None = None, urgent: bool = False) -> None:
     """buttons: do 3 gumba (natpis, link) ispod obavijesti – samo za udarne termine.
     Dodir same obavijesti otvara aplikaciju ntfy (namjerno bez linka), pa termin biraš gumbom."""
     actions = "; ".join(f"view, {label.replace(',', ' ')}, {url}" for label, url in (buttons or [])[:3])
@@ -103,8 +104,8 @@ def notify(topic: str | None, title: str, message: str, high: bool = False,
         data=message.encode("utf-8"),
         headers={
             "Title": title.encode("utf-8"),
-            "Tags": "tennis",
-            "Priority": "high" if high else "default",
+            "Tags": "rotating_light,tennis" if urgent else "tennis",
+            "Priority": "urgent" if urgent else "high" if high else "default",
             **({"Actions": actions.encode("utf-8")} if actions else {}),
         },
         timeout=15,
@@ -149,8 +150,9 @@ def local_start(start_date: str, start_time: str) -> datetime:
     return utc.astimezone(TZ)
 
 
-def slots_for_day(entries: list[dict], courts: dict, day: date, any_slot: bool) -> list[Slot]:
-    lo, hi = ("00:00", "23:59") if any_slot else WINDOWS[day.weekday()]
+def slots_for_day(entries: list[dict], courts: dict, day: date, any_slot: bool,
+                  window: tuple[str, str] | None = None) -> list[Slot]:
+    lo, hi = ("00:00", "23:59") if any_slot else window or WINDOWS[day.weekday()]
     out = {}
     for e in entries:
         rid = e.get("resource_id") or e.get("resourceId")
@@ -362,12 +364,13 @@ def is_prime(s: Slot) -> bool:
     return s.start_utc.astimezone(TZ).weekday() < 5 and WORKDAY[0] <= s.start <= WORKDAY[1]
 
 
-def notify_slots(topic: str | None, title: str, slots: list[Slot]) -> None:
+def notify_slots(topic: str | None, title: str, slots: list[Slot], priority: bool = False) -> None:
     """Udarni termini po 3 u obavijesti (ntfy dopušta 3 gumba), svaki s gumbom za plaćanje tog
     terena; ostali (vikend) u jednoj obavijesti samo kao popis, bez gumba."""
     slots = sorted(slots, key=lambda s: (s.start_utc, s.court))
-    prime = [s for s in slots if is_prime(s)]
-    other = [s for s in slots if not is_prime(s)]
+    # prioritetna provjera: svi termini s gumbom i hitnom obavijesti
+    prime = slots if priority else [s for s in slots if is_prime(s)]
+    other = [] if priority else [s for s in slots if not is_prime(s)]
 
     def describe(s: Slot) -> tuple[str, str]:
         d = s.start_utc.astimezone(TZ).date()
@@ -386,7 +389,7 @@ def notify_slots(topic: str | None, title: str, slots: list[Slot]) -> None:
             lines.append(f"🔥 {text}")
             buttons.append((label, booking_url(s)))
         suffix = f" ({i}/{len(chunks)})" if len(chunks) > 1 else ""
-        notify(topic, title + suffix, "\n".join(lines), buttons=buttons)
+        notify(topic, title + suffix, "\n".join(lines), buttons=buttons, urgent=priority)
     if other:
         club = load_config().get("link", CLUB_LINK)
         notify(topic, f"{title} – ostali", "\n".join("🎾 " + describe(s)[0] for s in other),
@@ -449,6 +452,10 @@ def record_failure(topic: str | None, state: dict, message: str) -> None:
 
 
 def watch(args, topic: str | None) -> int:
+    global STATE_FILE, LOCK_FILE
+    if args.date:  # prioritetna provjera ima svoje stanje i bravu, da ne čeka redovnu
+        STATE_FILE = HERE / "stanje_prioritet.json"
+        LOCK_FILE = HERE / "prioritet.lock"
     now = datetime.now(TZ)
     if not args.start_at and (now.hour >= NIGHT[0] or now.hour < NIGHT[1]):
         print("Noć je – preskačem provjeru.")
@@ -472,9 +479,19 @@ def _watch(args, topic: str | None) -> int:
 
     now = datetime.now(TZ)
     today = now.date()
-    last = today + timedelta(days=args.days_ahead)
-    days = [today + timedelta(days=i) for i in range(args.days_ahead + 1)]
-    days = [d for d in days if args.any or d.weekday() in WINDOWS]
+    window = None
+    if args.date:
+        pdate = date.fromisoformat(args.date)
+        if pdate < today:
+            print(f"Prioritetni datum {fmt_day(pdate)} je prošao – obriši zadatak „Padel prioritet”.")
+            return 0
+        days, last = [pdate], pdate
+        window = (args.time_from, args.time_to)
+        print(f"PRIORITET: {fmt_day(pdate)}, početak {window[0]}–{window[1]}")
+    else:
+        last = today + timedelta(days=args.days_ahead)
+        days = [today + timedelta(days=i) for i in range(args.days_ahead + 1)]
+        days = [d for d in days if args.any or d.weekday() in WINDOWS]
 
     deadline = time.monotonic() + args.retry_minutes * 60
     attempts = 0
@@ -514,14 +531,15 @@ def _watch(args, topic: str | None) -> int:
     present: list[str] = []
     new_slots: list[Slot] = []
     for d in have:
-        slots = slots_for_day(entries, courts, d, args.any)
+        slots = slots_for_day(entries, courts, d, args.any, window)
         if d == today:  # termini koji su već počeli
             slots = [s for s in slots if s.start > now.strftime("%H:%M")]
         new = []
         for s in slots:
             key = f"{d.isoformat()}|{s.start}|{s.court}"
             present.append(key)
-            if ts - seen.get(key, 0) > REAPPEAR_HOURS * 3600:
+            reappear = PRIORITY_REAPPEAR_MIN * 60 if args.date else REAPPEAR_HOURS * 3600
+            if ts - seen.get(key, 0) > reappear:
                 new.append(s)
         print(f"{fmt_day(d)}: slobodno {len(slots)}, novo {len(new)}")
         new_slots += new
@@ -532,7 +550,11 @@ def _watch(args, topic: str | None) -> int:
     sent = True
     if new_slots:
         try:
-            notify_slots(topic, f"🆕 Padel – novi termini ({DURATION} min)", new_slots)
+            if args.date:
+                notify_slots(topic, f"🚨 PRIORITET – slobodan termin ({DURATION} min)", new_slots,
+                             priority=True)
+            else:
+                notify_slots(topic, f"🆕 Padel – novi termini ({DURATION} min)", new_slots)
         except Exception as exc:  # termini ostaju "novi" pa se javljaju u idućoj provjeri
             print(f"Obavijest nije poslana, pokušat ću u idućoj provjeri: {exc}")
             sent = False
@@ -582,6 +604,10 @@ def main() -> int:
                     help="skriveni preglednik (Playtomic mu možda ne prikaže termine)")
     ap.add_argument("--debug", action="store_true", help="spremi screenshot i podatke u mapu debug")
     ap.add_argument("--log", help="ispis dodaj u ovu datoteku (za pokretanje iz Task Schedulera)")
+    ap.add_argument("--date", help="uz --watch: prioritetno prati samo ovaj datum (YYYY-MM-DD), "
+                                   "hitne obavijesti s gumbom za svaki teren")
+    ap.add_argument("--from", dest="time_from", default="17:00", help="uz --date: najraniji početak")
+    ap.add_argument("--to", dest="time_to", default="21:00", help="uz --date: najkasniji početak")
     ap.add_argument("--watch", action="store_true",
                     help="provjeri sve dane do --days-ahead i javi samo NOVE termine")
     ap.add_argument("--test-notify", action="store_true", help="pošalji probnu obavijest i izađi")

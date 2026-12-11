@@ -5,3 +5,6 @@ debug/
 zapis.txt
 stanje.json
 provjera.lock
+stanje_prioritet.json
+prioritet.lock
+zapis_prioritet.txt

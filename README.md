@@ -114,6 +114,24 @@ Get-ScheduledTaskInfo "Padel provjera" | Select LastRunTime, LastTaskResult, Nex
 - Brisanje: `Unregister-ScheduledTask "Padel provjera" -Confirm:$false`
 - Da ti opet javi sve trenutne termine, obriši `stanje.json`.
 
+## 5. Prioritetna provjera određenog dana
+
+Kad ti je neki dan posebno važan, posebni zadatak ga provjerava **svake 2 minute** i šalje
+**hitnu obavijest** (prolazi i kroz „ne ometaj”) s gumbom za plaćanje svakog slobodnog terena.
+Ima vlastito stanje i bravu, pa ne čeka redovne provjere. Termin koji se oslobodi nakon 30 min
+javlja ponovno. Primjer za pet 18.12., početak 18–21 h (u folderu projekta):
+
+```powershell
+$py  = Join-Path (Split-Path (python -c "import sys; print(sys.executable)")) pythonw.exe
+$dir = $PWD.Path
+$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -WakeToRun -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew
+$a3  = New-ScheduledTaskAction -Execute $py -Argument "padel_obavijest.py --watch --date 2026-12-18 --from 18:00 --to 21:00 --log zapis_prioritet.txt" -WorkingDirectory $dir
+$t3  = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 2) -RepetitionDuration ((Get-Date "2026-12-18 21:00") - (Get-Date))
+Register-ScheduledTask -TaskName "Padel prioritet" -Action $a3 -Trigger $t3 -Settings $set -Force
+```
+
+Nakon tog dana zadatak obriši: `Unregister-ScheduledTask "Padel prioritet" -Confirm:$false`
+
 ## Postavke
 
 Na vrhu `padel_obavijest.py`:
