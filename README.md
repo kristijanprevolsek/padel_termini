@@ -114,23 +114,22 @@ Get-ScheduledTaskInfo "Padel provjera" | Select LastRunTime, LastTaskResult, Nex
 - Brisanje: `Unregister-ScheduledTask "Padel provjera" -Confirm:$false`
 - Da ti opet javi sve trenutne termine, obriši `stanje.json`.
 
-## 5. Prioritetna provjera određenog dana
+## 5. Prioritetni dani – aplikacija „Padel prioriteti”
 
-Kad ti je neki dan posebno važan, posebni zadatak ga provjerava **svake 2 minute** i šalje
-**hitnu obavijest** (prolazi i kroz „ne ometaj”) s gumbom za plaćanje svakog slobodnog terena.
-Ima vlastito stanje i bravu, pa ne čeka redovne provjere. Termin koji se oslobodi nakon 30 min
-javlja ponovno. Primjer za pet 18.12., početak 18–21 h (u folderu projekta):
+Za dane koji su ti posebno važni otvori **`prioriteti.pyw`** (dvoklik; za prečac na desktopu:
+desni klik → *Send to* → *Desktop*). U prozoru:
 
-```powershell
-$py  = Join-Path (Split-Path (python -c "import sys; print(sys.executable)")) pythonw.exe
-$dir = $PWD.Path
-$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -WakeToRun -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew
-$a3  = New-ScheduledTaskAction -Execute $py -Argument "padel_obavijest.py --watch --date 2026-12-18 --from 18:00 --to 21:00 --log zapis_prioritet.txt" -WorkingDirectory $dir
-$t3  = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 2) -RepetitionDuration ((Get-Date "2026-12-18 21:00") - (Get-Date))
-Register-ScheduledTask -TaskName "Padel prioritet" -Action $a3 -Trigger $t3 -Settings $set -Force
-```
+- **Dodaj** dan (sljedeća 3 tjedna) i raspon početka termina, npr. pet 18.12., 18:00–21:00.
+  Isti dan dodan ponovno zamjenjuje stari raspon.
+- **Obriši odabrano** – makni dan s popisa. Prošli dani se brišu sami.
+- **Postavi / obnovi automatsku provjeru** – jednom klikne postavi zadatak „Padel prioritet”
+  koji svake **2 minute** provjerava sve dane s popisa (prazan popis = odmah završi, bez preglednika).
+- **Provjeri sad** – pokreni provjeru odmah; rezultat se za minutu-dvije pojavi u donjem dijelu prozora.
 
-Nakon tog dana zadatak obriši: `Unregister-ScheduledTask "Padel prioritet" -Confirm:$false`
+Za prioritetne dane stiže **hitna obavijest** (🚨, prolazi i kroz „ne ometaj”) s gumbom za
+plaćanje svakog slobodnog terena; termin koji se oslobodi nakon 30 min javlja ponovno.
+Dan dalje od 7 dana čeka dok ga Playtomic ne otvori. Popis je u `prioriteti.json`,
+a zapis u `zapis_prioritet.txt`.
 
 ## Postavke
 

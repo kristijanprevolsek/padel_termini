@@ -56,6 +56,7 @@ HERE = Path(__file__).resolve().parent
 CONFIG_FILE = HERE / "postavke.json"
 STATE_FILE = HERE / "stanje.json"     # termini javljeni u prethodnoj provjeri
 LOCK_FILE = HERE / "provjera.lock"    # sprječava dvije provjere istovremeno
+PRIORITY_FILE = HERE / "prioriteti.json"  # prioritetni dani (uređuje se u prioriteti.pyw)
 NIGHT = (23, 7)                       # noću (23–7 h) se ne provjerava
 FAIL_NOTIFY_AFTER = 3                 # grešku javi tek nakon ovoliko neuspjelih provjera zaredom
 REAPPEAR_HOURS = 3                    # termin koji nestane pa se vrati unutar ovoliko sati nije "nov"
@@ -451,15 +452,43 @@ def record_failure(topic: str | None, state: dict, message: str) -> None:
     save_state(state)
 
 
+def load_priorities() -> list[dict]:
+    """[{"datum": "2026-12-18", "od": "18:00", "do": "21:00"}, ...]"""
+    try:
+        items = json.loads(PRIORITY_FILE.read_text(encoding="utf-8-sig"))
+        return [i for i in items if {"datum", "od", "do"} <= set(i)]
+    except (OSError, ValueError):
+        return []
+
+
+def active_priorities(args, today: date) -> list[tuple[date, tuple[str, str]]]:
+    """Prioritetni dani koji još nisu prošli (prošle odmah briše iz prioriteti.json)."""
+    if args.date:
+        items = [{"datum": args.date, "od": args.time_from, "do": args.time_to}]
+    else:
+        items = load_priorities()
+        keep = [i for i in items if i["datum"] >= today.isoformat()]
+        if len(keep) != len(items):
+            PRIORITY_FILE.write_text(json.dumps(keep, ensure_ascii=False, indent=1), encoding="utf-8")
+        items = keep
+    return sorted((date.fromisoformat(i["datum"]), (i["od"], i["do"])) for i in items
+                  if i["datum"] >= today.isoformat())
+
+
 def watch(args, topic: str | None) -> int:
     global STATE_FILE, LOCK_FILE
-    if args.date:  # prioritetna provjera ima svoje stanje i bravu, da ne čeka redovnu
+    if args.date or args.priority:  # prioritetna provjera ima svoje stanje i bravu
         STATE_FILE = HERE / "stanje_prioritet.json"
         LOCK_FILE = HERE / "prioritet.lock"
     now = datetime.now(TZ)
     if not args.start_at and (now.hour >= NIGHT[0] or now.hour < NIGHT[1]):
         print("Noć je – preskačem provjeru.")
         return 0
+    if args.priority and not args.date:
+        horizon = now.date() + timedelta(days=args.days_ahead)
+        if not any(d <= horizon for d, _ in active_priorities(args, now.date())):
+            print("Nema aktivnih prioritetnih dana.")
+            return 0
     if not acquire_lock():
         print("Druga provjera je upravo u tijeku – preskačem.")
         return 0
@@ -479,15 +508,20 @@ def _watch(args, topic: str | None) -> int:
 
     now = datetime.now(TZ)
     today = now.date()
-    window = None
-    if args.date:
-        pdate = date.fromisoformat(args.date)
-        if pdate < today:
-            print(f"Prioritetni datum {fmt_day(pdate)} je prošao – obriši zadatak „Padel prioritet”.")
+    windows: dict[date, tuple[str, str]] = {}
+    priority = bool(args.date or args.priority)
+    if priority:
+        horizon = today + timedelta(days=args.days_ahead)  # dalje Playtomic još nije otvorio
+        pr = active_priorities(args, today)
+        windows = {d: w for d, w in pr if d <= horizon}
+        for d, w in pr:
+            note = "" if d <= horizon else " (još nije otvoren – čeka)"
+            print(f"PRIORITET: {fmt_day(d)}, početak {w[0]}–{w[1]}{note}")
+        if not windows:
+            print("Nema aktivnih prioritetnih dana.")
             return 0
-        days, last = [pdate], pdate
-        window = (args.time_from, args.time_to)
-        print(f"PRIORITET: {fmt_day(pdate)}, početak {window[0]}–{window[1]}")
+        days = sorted(windows)
+        last = days[-1]
     else:
         last = today + timedelta(days=args.days_ahead)
         days = [today + timedelta(days=i) for i in range(args.days_ahead + 1)]
@@ -531,14 +565,14 @@ def _watch(args, topic: str | None) -> int:
     present: list[str] = []
     new_slots: list[Slot] = []
     for d in have:
-        slots = slots_for_day(entries, courts, d, args.any, window)
+        slots = slots_for_day(entries, courts, d, args.any, windows.get(d))
         if d == today:  # termini koji su već počeli
             slots = [s for s in slots if s.start > now.strftime("%H:%M")]
         new = []
         for s in slots:
             key = f"{d.isoformat()}|{s.start}|{s.court}"
             present.append(key)
-            reappear = PRIORITY_REAPPEAR_MIN * 60 if args.date else REAPPEAR_HOURS * 3600
+            reappear = PRIORITY_REAPPEAR_MIN * 60 if priority else REAPPEAR_HOURS * 3600
             if ts - seen.get(key, 0) > reappear:
                 new.append(s)
         print(f"{fmt_day(d)}: slobodno {len(slots)}, novo {len(new)}")
@@ -550,7 +584,7 @@ def _watch(args, topic: str | None) -> int:
     sent = True
     if new_slots:
         try:
-            if args.date:
+            if priority:
                 notify_slots(topic, f"🚨 PRIORITET – slobodan termin ({DURATION} min)", new_slots,
                              priority=True)
             else:
@@ -608,6 +642,8 @@ def main() -> int:
                                    "hitne obavijesti s gumbom za svaki teren")
     ap.add_argument("--from", dest="time_from", default="17:00", help="uz --date: najraniji početak")
     ap.add_argument("--to", dest="time_to", default="21:00", help="uz --date: najkasniji početak")
+    ap.add_argument("--priority", action="store_true",
+                    help="uz --watch: prati prioritetne dane iz prioriteti.json (aplikacija prioriteti.pyw)")
     ap.add_argument("--watch", action="store_true",
                     help="provjeri sve dane do --days-ahead i javi samo NOVE termine")
     ap.add_argument("--test-notify", action="store_true", help="pošalji probnu obavijest i izađi")
