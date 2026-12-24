@@ -139,6 +139,23 @@ dane (žuti su već na popisu), a na vrhu vidiš radi li praćenje i kad je bila
 - Ako se zaglavi, sam se ugasi, a zadatak ga pokrene za najviše 5 minuta.
 - Zapis je u `zapis_stalno.txt`, popis prioriteta u `prioriteti.json`.
 
+### Svaki tjedan isti dan
+
+U prozoru odaberi dan i raspon te uključi **Ponavljaj svaki tjedan**, ili s mobitela pošalji
+`prati svaki pon 20-21:30`. Ostaje na popisu dok ga ne makneš. Ako za neki datum dodaš i
+zaseban prioritet, za taj datum vrijedi njegov raspon.
+
+### Naredbe s mobitela
+
+U prozoru klikni **Mobitel**, kopiraj topic i dodaj ga u aplikaciju ntfy. U njega piši:
+`slobodno`, `prati pet 18-21`, `prati 18.1. 18-21`, `prati svaki pon 20-21:30`, `makni pet`,
+`makni svaki pon`, `pauza do 10.1.`, `nastavi`, `status`. Bilo što drugo vrati popis naredbi.
+Radi samo dok je uključeno stalno praćenje i laptop budan; naredbe poslane u međuvremenu
+izvrše se kad se probudi (ntfy ih čuva oko 12 sati). Topic nemoj dijeliti.
+
+Kad javljeni udarni ili prioritetni termin više nije slobodan u dvije provjere zaredom, stigne
+tiha obavijest. Ako se opet oslobodi, javlja se kao nov.
+
 ## 6. Alarm kad provjere stanu
 
 Laptop koji spava ne može javiti da spava, pa to radi besplatni servis healthchecks.io:

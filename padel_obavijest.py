@@ -92,7 +92,8 @@ def load_config() -> dict:
 
 
 def notify(topic: str | None, title: str, message: str, high: bool = False,
-           buttons: list[tuple[str, str]] | None = None, urgent: bool = False) -> None:
+           buttons: list[tuple[str, str]] | None = None, urgent: bool = False,
+           quiet: bool = False) -> None:
     """buttons: do 3 gumba (natpis, link) ispod obavijesti – samo za udarne termine.
     Dodir same obavijesti otvara aplikaciju ntfy (namjerno bez linka), pa termin biraš gumbom."""
     actions = "; ".join(f"view, {label.replace(',', ' ')}, {url}" for label, url in (buttons or [])[:3])
@@ -106,7 +107,7 @@ def notify(topic: str | None, title: str, message: str, high: bool = False,
         headers={
             "Title": title.encode("utf-8"),
             "Tags": "rotating_light,tennis" if urgent else "tennis",
-            "Priority": "urgent" if urgent else "high" if high else "default",
+            "Priority": "urgent" if urgent else "high" if high else "low" if quiet else "default",
             **({"Actions": actions.encode("utf-8")} if actions else {}),
         },
         timeout=15,
@@ -467,10 +468,11 @@ def record_failure(topic: str | None, state: dict, message: str) -> None:
 
 
 def load_priorities() -> list[dict]:
-    """[{"datum": "2026-12-18", "od": "18:00", "do": "21:00"}, ...]"""
+    """[{"datum": "2026-12-18", "od": "18:00", "do": "21:00"},
+    {"tjedno": 0, "od": "20:00", "do": "21:30"}, ...]; tjedno: 0 = svaki ponedjeljak."""
     try:
         items = json.loads(PRIORITY_FILE.read_text(encoding="utf-8-sig"))
-        return [i for i in items if {"datum", "od", "do"} <= set(i)]
+        return [i for i in items if {"od", "do"} <= set(i) and ("datum" in i or "tjedno" in i)]
     except (OSError, ValueError):
         return []
 
@@ -481,12 +483,20 @@ def active_priorities(args, today: date) -> list[tuple[date, tuple[str, str]]]:
         items = [{"datum": args.date, "od": args.time_from, "do": args.time_to}]
     else:
         items = load_priorities()
-        keep = [i for i in items if i["datum"] >= today.isoformat()]
+        keep = [i for i in items if "tjedno" in i or i["datum"] >= today.isoformat()]
         if len(keep) != len(items):
             PRIORITY_FILE.write_text(json.dumps(keep, ensure_ascii=False, indent=1), encoding="utf-8")
         items = keep
-    return sorted((date.fromisoformat(i["datum"]), (i["od"], i["do"])) for i in items
-                  if i["datum"] >= today.isoformat())
+    days: dict[date, tuple[str, str]] = {}
+    for i in items:  # tjedni: svaki takav dan dokle Playtomic otvara termine
+        for n in range(DAYS_AHEAD + 1):
+            d = today + timedelta(days=n)
+            if d.weekday() == i.get("tjedno"):
+                days[d] = (i["od"], i["do"])
+    for i in items:  # točan datum ima prednost pred tjednim
+        if i.get("datum", "") >= today.isoformat():
+            days[date.fromisoformat(i["datum"])] = (i["od"], i["do"])
+    return sorted(days.items())
 
 
 def watch(args, topic: str | None) -> int:

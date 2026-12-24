@@ -25,6 +25,8 @@ from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 
+import padel_naredbe as cmd
+
 HERE = Path(__file__).resolve().parent
 PRIORITY_FILE = HERE / "prioriteti.json"
 LOG_FILE = HERE / "zapis_stalno.txt"
@@ -54,12 +56,13 @@ def load() -> list[dict]:
     except (OSError, ValueError):
         return []
     today = date.today().isoformat()
-    items = [i for i in items if {"datum", "od", "do"} <= set(i)]
-    return sorted((i for i in items if i["datum"] >= today), key=lambda i: i["datum"])
+    items = [i for i in items if {"od", "do"} <= set(i)]
+    weekly = sorted((i for i in items if "tjedno" in i), key=lambda i: i["tjedno"])
+    dated = sorted((i for i in items if i.get("datum", "") >= today), key=lambda i: i["datum"])
+    return weekly + dated
 
 
 def save(items: list[dict]) -> None:
-    items = sorted(items, key=lambda i: i["datum"])
     PRIORITY_FILE.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
@@ -124,7 +127,7 @@ CARD = "#FFFFFF"
 SOFT = "#E3EBF7"
 RED = "#B3261E"
 OPEN_DAYS = 7          # Playtomic otvara termine ovoliko dana unaprijed
-PRESETS = [("17:00", "21:00"), ("18:00", "21:00"), ("19:00", "20:30"), ("09:00", "12:00")]
+PRESETS = [("17:00", "21:00"), ("18:00", "21:00"), ("20:00", "21:30"), ("09:00", "12:00")]
 
 
 def sharp_text() -> None:
@@ -175,7 +178,7 @@ class App(tk.Tk):
         self.f = {name: tkfont.Font(family=family, size=size, weight=weight) for name, size, weight in (
             ("title", 16, "bold"), ("head", 11, "bold"), ("body", 10, "normal"),
             ("strong", 10, "bold"), ("small", 9, "normal"))}
-        self.geometry(f"{self.px(560)}x{self.px(700)}")
+        self.geometry(f"{self.px(560)}x{self.px(740)}")
         self.minsize(self.px(520), self.px(620))
         self._style()
 
@@ -286,6 +289,11 @@ class App(tk.Tk):
         for a, b in PRESETS:
             self.button(quick, f"{a}–{b}", lambda a=a, b=b: self.set_range(a, b)).pack(
                 side="left", padx=(0, self.px(6)))
+        self.weekly = tk.BooleanVar()
+        self.weekly_box = tk.Checkbutton(
+            c, variable=self.weekly, command=self._label_save, font=self.f["body"], bg=CARD, fg=INK,
+            activebackground=CARD, selectcolor=CARD, anchor="w", bd=0, highlightthickness=0, cursor="hand2")
+        self.weekly_box.pack(fill="x", pady=(self.px(8), 0))
         self.hint = self.text(c, "", "small", MUTED)
         self.hint.pack(fill="x", pady=(self.px(8), 0))
 
@@ -302,32 +310,46 @@ class App(tk.Tk):
 
     def pick(self, d: date) -> None:
         self.selected = d
-        chosen = {i["datum"]: i for i in self.items}
+        dates = {i["datum"] for i in self.items if "datum" in i}
+        weekdays = {i["tjedno"] for i in self.items if "tjedno" in i}
         for day, b in self.cells.items():
-            on, has = day == d, day.isoformat() in chosen
+            on, has = day == d, day.isoformat() in dates or day.weekday() in weekdays
             bg, fg = (COURT, "white") if on else (BALL, INK) if has else (PAGE, INK)
             b.config(bg=bg, fg=fg, activebackground=COURT_DARK if on else SOFT,
                      activeforeground=fg if on else INK, highlightbackground=CARD,
                      font=self.f["strong" if on or has else "body"])
-        item = chosen.get(d.isoformat())
+        item = self._find("datum", d.isoformat()) or self._find("tjedno", d.weekday())
         if item:
             self.set_range(item["od"], item["do"])
-        self.save_btn.config(text="Spremi promjenu" if item else "Dodaj")
+        self.weekly.set(bool(item and "tjedno" in item))
+        self.weekly_box.config(text=f"Ponavljaj svaki tjedan ({DAY_NAMES[d.weekday()]})")
+        self._label_save()
         opens = d - timedelta(days=OPEN_DAYS)
         self.hint.config(fg=MUTED, text=(
             f"{fmt(d)} je već otvoren za rezervacije."
             if datetime.now() >= datetime(opens.year, opens.month, opens.day, 8)
             else f"{fmt(d)} Playtomic otvara {'danas' if opens == date.today() else fmt(opens)} u 8:00."))
 
+    def _find(self, field: str, value) -> dict | None:
+        return next((i for i in self.items if i.get(field) == value), None)
+
+    def _target(self) -> tuple[str, str | int]:
+        return ("tjedno", self.selected.weekday()) if self.weekly.get() else (
+            "datum", self.selected.isoformat())
+
+    def _label_save(self) -> None:
+        self.save_btn.config(text="Spremi promjenu" if self._find(*self._target()) else "Dodaj")
+
     def add(self) -> None:
-        a, b, day = self.t_from.get(), self.t_to.get(), self.selected.isoformat()
+        a, b = self.t_from.get(), self.t_to.get()
         if a > b:
             self.hint.config(text="Vrijeme „od” mora biti prije vremena „do”.", fg=RED)
             return
-        self._store([i for i in self.items if i["datum"] != day] + [{"datum": day, "od": a, "do": b}])
+        field, value = self._target()
+        self._store([i for i in load() if i.get(field) != value] + [{field: value, "od": a, "do": b}])
 
-    def delete(self, day: str) -> None:
-        self._store([i for i in self.items if i["datum"] != day])
+    def delete(self, item: dict) -> None:
+        self._store([i for i in load() if i != item])
 
     def _store(self, items: list[dict]) -> None:
         try:
@@ -381,15 +403,15 @@ class App(tk.Tk):
                                  "prate redovno, od 17 do 21 h, a vikendom od 9 do 12 h.",
                       fg=MUTED, justify="left").pack(fill="x", pady=self.px(4))
         for i in self.items:
-            d = date.fromisoformat(i["datum"])
+            d = None if "tjedno" in i else date.fromisoformat(i["datum"])
             row = tk.Frame(self.rows, bg=CARD)
             row.pack(fill="x", pady=self.px(2))
-            waiting = (d - date.today()).days > OPEN_DAYS
+            waiting = d is not None and (d - date.today()).days > OPEN_DAYS
             tk.Frame(row, bg=LINE if waiting else BALL, width=self.px(5)).pack(
                 side="left", fill="y", padx=(0, self.px(10)))
-            self.text(row, fmt(d), "strong", width=15).pack(side="left")
+            self.text(row, fmt(d) if d else f"svaki tjedan {DAY_NAMES[i['tjedno']]}", "strong", width=16).pack(side="left")
             self.text(row, f"{i['od']}–{i['do']}").pack(side="left")
-            self.button(row, "Obriši", lambda day=i["datum"]: self.delete(day), "bare").pack(side="right")
+            self.button(row, "Obriši", lambda i=i: self.delete(i), "bare").pack(side="right")
             if waiting:
                 self.text(row, f"od {(d - timedelta(days=OPEN_DAYS)).strftime('%d.%m.')}", "small",
                           MUTED).pack(side="right", padx=self.px(6))
@@ -402,6 +424,7 @@ class App(tk.Tk):
         self.check_btn.pack(side="left")
         self.log_btn = self.button(row, "Prikaži zapis", self.show_log, "bare")
         self.log_btn.pack(side="left", padx=self.px(6))
+        self.button(row, "Mobitel", self.show_phone, "bare").pack(side="left")
         self.on_btn = self.button(row, "Uključi praćenje", self.switch, "main")
         self.off_btn = self.button(row, "Vrati stare zadatke", self.switch, "bare")
 
@@ -412,8 +435,15 @@ class App(tk.Tk):
 
     def refresh_status(self) -> None:
         if not self.busy and self.alive is not None:
-            self.state.config(text="Praćenje radi" if self.alive else "Praćenje ne radi")
-            self.dot.itemconfig(self.dot_id, fill=BALL if self.alive else COURT)
+            until = cmd.paused_until() if self.alive else None
+            pause = "Pauza" if until == cmd.FOREVER else until and f"Pauza do {fmt(date.fromisoformat(until))}"
+            self.state.config(text=pause or ("Praćenje radi" if self.alive else "Praćenje ne radi"))
+            self.dot.itemconfig(self.dot_id, fill=BALL if self.alive and not until else COURT)
+            self.check_btn.config(text="Prekini pauzu" if until else "Provjeri sad")
+            if load() != self.items:  # popis je promijenjen s mobitela
+                self.items = load()
+                self.refresh_list()
+                self.pick(self.selected)
             show, hide = (self.off_btn, self.on_btn) if self.alive else (self.on_btn, self.off_btn)
             hide.pack_forget()
             show.pack(side="right")
@@ -424,6 +454,10 @@ class App(tk.Tk):
 
     def run_now(self) -> None:
         try:
+            if cmd.paused_until():
+                cmd.clear_pause()
+                self.last.config(text="Pauza je prekinuta.")
+                return
             CHECK_NOW.touch()
             self.last.config(text="Provjera je zatražena…")
         except OSError as exc:
@@ -464,6 +498,40 @@ class App(tk.Tk):
                 messagebox.showerror("Padel prioriteti", f"Nije uspjelo:\n{result[-1][:800]}")
 
         wait()
+
+    def show_phone(self) -> None:
+        try:
+            topic = cmd.command_topic()
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Padel prioriteti", f"postavke.json se ne može pročitati.\n{exc}")
+            return
+        win = tk.Toplevel(self, bg=CARD)
+        win.title("Naredbe s mobitela")
+        c = tk.Frame(win, bg=CARD)
+        c.pack(padx=self.px(18), pady=self.px(16))
+        self.text(c, "U aplikaciji ntfy dodaj ovaj topic i u njega piši naredbe:").pack(fill="x")
+        row = tk.Frame(c, bg=CARD)
+        row.pack(fill="x", pady=self.px(8))
+        box = tk.Entry(row, font=self.f["strong"], fg=INK, width=36, relief="flat", readonlybackground=PAGE)
+        box.insert(0, topic)
+        box.config(state="readonly")
+        box.pack(side="left", ipady=self.px(6), fill="x", expand=True)
+
+        def copy() -> None:
+            self.clipboard_clear()
+            self.clipboard_append(topic)
+            btn.config(text="Kopirano")
+
+        btn = self.button(row, "Kopiraj", copy)
+        btn.pack(side="left", padx=(self.px(8), 0))
+        self.text(c, "Ne dijeli ga: tko ga zna, može ti mijenjati prioritete i pauzu.", "small",
+                  MUTED).pack(fill="x")
+        for line in cmd.HELP.splitlines():
+            what, _, why = line.partition(" – ")
+            r = tk.Frame(c, bg=CARD)
+            r.pack(fill="x", pady=(self.px(6), 0))
+            self.text(r, what, "strong", width=25).pack(side="left")
+            self.text(r, why, fg=MUTED).pack(side="left")
 
     def show_log(self) -> None:
         win = tk.Toplevel(self, bg=CARD)

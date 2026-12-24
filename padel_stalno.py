@@ -34,12 +34,15 @@ if BACKGROUND:  # prije uvoza ostalog, da se zapiše i greška pri uvozu
 
 import argparse
 import ctypes
+import json
+import queue
 import socket
 import threading
 import time
 from datetime import date, datetime, timedelta
 from urllib.parse import parse_qs, urlparse
 
+import padel_naredbe as cmd
 import padel_obavijest as m
 
 PRIORITY_EVERY = 60          # s između provjera kad postoji prioritetni dan
@@ -55,11 +58,13 @@ ERROR_AFTER = 10 * 60        # s neprekidnih neuspjeha prije obavijesti o grešc
 HANG_AFTER = 6 * 60          # s bez pomaka: program se gasi, zadatak ga ponovno pokreće
 BROWSER_MAX_AGE = 6 * 3600
 PING_EVERY = 5 * 60
+GONE_AFTER = 2               # termin je nestao kad ga nema u ovoliko provjera zaredom
 PRIME_REAPPEAR_MIN = 30      # udarni termin koji se vrati nakon ovoliko minuta opet je nov
 INSTANCE_PORT = 47653        # sprječava dva stalna programa istovremeno
 
 PRIORITY_STATE = HERE / "stanje_prioritet.json"
 REGULAR_STATE = HERE / "stanje.json"
+ANNOUNCED_STATE = HERE / "stanje_javljeno.json"
 CHECK_NOW = HERE / "provjeri_sad"  # datoteku stvara gumb „Provjeri sad” u prioriteti.pyw
 
 beat = time.monotonic()
@@ -160,6 +165,10 @@ class Reader:
             self.page.locator(arrow).first.click(timeout=6000, force=True)
 
 
+def slot_key(s: m.Slot) -> str:
+    return f"{s.start_utc.astimezone(m.TZ).date().isoformat()}|{s.start}|{s.court}"
+
+
 def in_window(slot: m.Slot, window: tuple[str, str]) -> bool:
     return window[0] <= slot.start <= window[1]
 
@@ -178,8 +187,7 @@ class Tracker:
         seen, ts = state.get("seen", {}), time.time()
         new, new_keys, keys = [], set(), []
         for s in free:
-            d = s.start_utc.astimezone(m.TZ).date()
-            key = f"{d.isoformat()}|{s.start}|{s.court}"
+            key = slot_key(s)
             keys.append(key)
             pause = (m.PRIORITY_REAPPEAR_MIN if priority else PRIME_REAPPEAR_MIN if m.is_prime(s)
                      else m.REAPPEAR_HOURS * 60) * 60
@@ -196,6 +204,7 @@ class Tracker:
                 m.notify_slots(self.topic, title, new, priority=priority, note=note)
                 for k in new_keys:
                     self.first_seen.pop(k, None)
+                self._announce([slot_key(s) for s in new if priority or m.is_prime(s)])
             except Exception as exc:  # ostaju novi, javljaju se u idućoj provjeri
                 say(f"Obavijest nije poslana, pokušat ću ponovno: {type(exc).__name__}")
                 sent = False
@@ -209,11 +218,69 @@ class Tracker:
         m.save_state(state)
         return len(new), sent
 
+    # --- javljeni termini koji su u međuvremenu nestali --------------------------------
+    @staticmethod
+    def _load() -> dict[str, int]:
+        """{ključ termina: koliko ga provjera zaredom nema}"""
+        try:
+            return json.loads(ANNOUNCED_STATE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    @staticmethod
+    def _store(waiting: dict[str, int]) -> None:
+        ANNOUNCED_STATE.write_text(json.dumps(waiting, ensure_ascii=False), encoding="utf-8")
+
+    def _announce(self, keys: list[str]) -> None:
+        self._store({**self._load(), **dict.fromkeys(keys, 0)})
+
+    def forget(self) -> None:
+        ANNOUNCED_STATE.unlink(missing_ok=True)
+
+    def check_gone(self, days: list[date], available: set[str], now: datetime) -> None:
+        """Tiho javi udarne i prioritetne termine koji više nisu slobodni."""
+        waiting, gone = self._load(), []
+        if not waiting:
+            return
+        covered = {d.isoformat() for d in days}
+        for key in list(waiting):
+            day, start, _ = key.split("|", 2)
+            if f"{day} {start}" <= f"{now:%Y-%m-%d %H:%M}":  # već je počeo
+                del waiting[key]
+            elif day in covered:
+                waiting[key] = 0 if key in available else waiting[key] + 1
+                if waiting[key] >= GONE_AFTER:
+                    gone.append(key)
+        if gone and self._tell_gone(sorted(gone)):
+            for key in gone:
+                del waiting[key]
+            for path in (PRIORITY_STATE, REGULAR_STATE):  # ako se vrati, opet je nov
+                m.STATE_FILE = path
+                state = m.load_state()
+                if [k for k in gone if state.get("seen", {}).pop(k, None)]:
+                    m.save_state(state)
+        self._store(waiting)
+
+    def _tell_gone(self, keys: list[str]) -> bool:
+        lines = []
+        for key in keys:
+            day, start, court = key.split("|", 2)
+            lines.append(f"{m.fmt_day(date.fromisoformat(day))} {start} – {court.split(' ///')[0]}")
+        title = "Termin više nije slobodan" if len(keys) == 1 else "Termini više nisu slobodni"
+        try:
+            m.notify(self.topic, title, "\n".join(lines), quiet=True)
+            return True
+        except Exception as exc:  # pokušaj opet u idućoj provjeri
+            say(f"Obavijest nije poslana: {type(exc).__name__}")
+            return False
+
 
 def priorities(today: date) -> dict[date, tuple[str, str]]:
     args = argparse.Namespace(date=None)
     horizon = today + timedelta(days=m.DAYS_AHEAD)
-    return {d: w for d, w in m.active_priorities(args, today) if d <= horizon}
+    now = datetime.now(m.TZ)
+    return {d: w for d, w in m.active_priorities(args, today)
+            if d <= horizon and not (d == now.date() and w[1] < f"{now:%H:%M}")}  # raspon je prošao
 
 
 def is_night(now: datetime) -> bool:
@@ -253,7 +320,12 @@ def watchdog() -> None:
 
 
 class Loop:
-    def __init__(self, reader, topic: str | None) -> None:
+    def __init__(self, reader, topic: str | None, commands: str | None = None) -> None:
+        self.commands = commands                  # topic za naredbe s mobitela
+        self.inbox: queue.Queue[str] = queue.Queue()
+        self.free: dict[date, list[m.Slot]] = {}  # zadnje viđeni slobodni termini po danu
+        self.free_at: datetime | None = None      # kad su zadnji put pročitani svi dani
+        self.answer_free = False                  # naredba „slobodno” čeka svježu provjeru
         self.reader, self.topic = reader, topic
         self.tracker = Tracker(topic)
         self.last_full = self.last_any = self.last_end = self.last_ping = float("-inf")
@@ -271,6 +343,8 @@ class Loop:
             return None
         if CHECK_NOW.exists():
             CHECK_NOW.unlink(missing_ok=True)
+            return "sve"
+        if self.answer_free:
             return "sve"
         prio = priorities(now.date())
         changed = prio != self.prio
@@ -302,6 +376,8 @@ class Loop:
             self._blocked(exc)
         except Exception as exc:
             self._failed(exc)
+        if self.answer_free:  # i kad provjera ne uspije, odgovori zadnjim poznatim
+            self._send_free()
         self.last_end = time.monotonic()
         touch()
 
@@ -323,6 +399,13 @@ class Loop:
                    if not (d in self.prio and in_window(s, self.prio[d]))]
         new_p, sent_p = self.tracker.update(PRIORITY_STATE, prio_free, True) if self.prio else (0, True)
         new_r, sent_r = self.tracker.update(REGULAR_STATE, regular, False)
+        available = {slot_key(s) for d in days for s in m.slots_for_day(entries, courts, d, True)}
+        self.tracker.check_gone(days, available, datetime.now(m.TZ))
+        for d in days:
+            self.free[d] = [s for s in prio_free + regular if s.start_utc.astimezone(m.TZ).date() == d]
+        self.free = {d: s for d, s in self.free.items() if d >= today}
+        if what == "sve":
+            self.free_at = datetime.now(m.TZ)
         text = f"{what}: {len(days)} dana za {took:.0f} s, slobodno {len(prio_free) + len(regular)}"
         text += f", novo {new_p + new_r}"
         if self.prio:
@@ -369,10 +452,137 @@ class Loop:
             self._tell("❌ Padel – greška", f"Provjere ne uspijevaju već 10 minuta.\n{text}", high=True)
             self.error_sent = True
 
+    # --- naredbe s mobitela --------------------------------------------------------------
+    def _reply(self, title: str, text: str) -> None:
+        try:
+            m.notify(self.commands, title, text)
+        except Exception as exc:
+            say(f"Odgovor na naredbu nije poslan: {type(exc).__name__}")
+
+    def _send_free(self) -> None:
+        self.answer_free = False
+        clock = datetime.now(m.TZ)
+        slots = [s for day in self.free.values() for s in day if s.start_utc > clock]
+        if not self.free_at:
+            self._reply("Slobodno", "Još nemam nijednu uspješnu provjeru.")
+            return
+        when = f"Stanje u {self.free_at:%H:%M}"
+        if self.free_at.date() != clock.date():
+            when = f"Stanje od {m.fmt_day(self.free_at.date())} u {self.free_at:%H:%M}"
+        if not slots:
+            self._reply("Slobodno", f"Nema slobodnih termina u tvojim rasponima.\n{when}")
+            return
+        try:
+            m.notify_slots(self.commands, "Slobodno", slots, note=when)
+        except Exception as exc:
+            say(f"Odgovor na naredbu nije poslan: {type(exc).__name__}")
+
+    @staticmethod
+    def _describe(item: dict) -> str:
+        day = ("svaki tjedan " + m.DAY_NAMES[item["tjedno"]] if "tjedno" in item
+               else m.fmt_day(date.fromisoformat(item["datum"])))
+        return f"{day} {item['od']}–{item['do']}"
+
+    def _priority_text(self) -> str:
+        items = m.load_priorities()
+        if not items:
+            return "Nema prioritetnih dana."
+        return "Prioriteti:\n" + "\n".join("• " + self._describe(i) for i in items)
+
+    def _status(self, now: datetime) -> str:
+        until = cmd.paused_until()
+        if until:
+            first = "Pauza je uključena" + ("." if until == cmd.FOREVER else
+                                            f" do {m.fmt_day(date.fromisoformat(until))}")
+        elif self.blocked:
+            first = "Playtomic odbija provjere, pa su usporene."
+        elif self.fail_since:
+            first = "Zadnje provjere ne uspijevaju."
+        else:
+            first = "Praćenje radi." + (" Noću (23–7 h) ne provjerava." if is_night(now) else "")
+        last = (f"Zadnja provjera svih dana: {self.free_at:%d.%m. %H:%M}" if self.free_at
+                else "Od pokretanja još nema provjere.")
+        return f"{first}\n{last}\n{self._priority_text()}"
+
+    def command(self, message: str, now: datetime) -> None:
+        c = cmd.parse(message, now.date())
+        say(f"Naredba s mobitela: {c.name}")
+        if c.error:
+            self._reply("Nisam razumio", c.error)
+        elif c.name == "slobodno":
+            fresh = self.free_at and (now - self.free_at).total_seconds() < 90
+            if fresh or cmd.paused_until() or is_night(now) or time.monotonic() < self.wait_until:
+                self._send_free()
+            else:
+                self.answer_free = True
+        elif c.name == "status":
+            self._reply("Status", self._status(now))
+        elif c.name == "pauza":
+            cmd.set_pause(c.day)
+            self._reply("Pauza", f"Nastavljam {m.fmt_day(c.day)} ujutro." if c.day
+                        else "Traje dok ne pošalješ „nastavi”.")
+        elif c.name == "nastavi":
+            cmd.clear_pause()
+            self._reply("Nastavljam", "Provjere kreću u 7 h." if is_night(now) else "Provjere opet rade.")
+        elif c.name == "prati":
+            self._add(c, now)
+        elif c.name == "makni":
+            self._remove(c)
+        else:
+            self._reply("Naredbe", cmd.HELP)
+
+    @staticmethod
+    def _save_priorities(items: list[dict]) -> None:
+        m.PRIORITY_FILE.write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    def _add(self, c: cmd.Command, now: datetime) -> None:
+        weekday = c.weekday if c.weekday is not None else c.day.weekday()
+        window = c.window or m.WINDOWS[weekday]
+        field, value = ("tjedno", weekday) if c.weekly else (
+            "datum", (c.day or cmd.next_weekday(weekday, now, window[1])).isoformat())
+        item = {field: value, "od": window[0], "do": window[1]}
+        self._save_priorities([i for i in m.load_priorities() if i.get(field) != value] + [item])
+        text = f"{self._describe(item)}, provjera svake minute."
+        if cmd.paused_until():
+            text += "\nKreće tek nakon pauze."
+        self._reply("Pratim", text)
+
+    def _remove(self, c: cmd.Command) -> None:
+        items = m.load_priorities()
+        weekday = c.weekday if c.weekday is not None else c.day.weekday()
+        weekly = [i for i in items if i.get("tjedno") == weekday]
+        dated = sorted((i for i in items if "datum" in i and (
+            i["datum"] == c.day.isoformat() if c.day
+            else date.fromisoformat(i["datum"]).weekday() == weekday)), key=lambda i: i["datum"])
+        hit = weekly if c.weekly else dated or ([] if c.day else weekly)
+        if not hit:
+            self._reply("Nije na popisu", self._priority_text())
+            return
+        items.remove(hit[0])
+        self._save_priorities(items)
+        self._reply("Maknuto", f"{self._describe(hit[0])}\n{self._priority_text()}")
+
+    def _paused(self, now: datetime) -> bool:
+        until = cmd.paused_until()
+        if not until:
+            return False
+        if now.date().isoformat() < until:
+            return True
+        cmd.clear_pause()
+        self._reply("Pauza je gotova", "Provjere opet rade.")
+        return False
+
     def tick(self) -> None:
         now = datetime.now(m.TZ)
+        while not self.inbox.empty():
+            self.command(self.inbox.get(), now)
         if is_night(now):
             self.reader.close()
+            return
+        if self._paused(now):
+            self.reader.close()
+            self.tracker.forget()  # nakon pauze stara dojava „nije slobodan” nema smisla
+            CHECK_NOW.unlink(missing_ok=True)
             return
         what = self.due(now, time.monotonic())
         if what:
@@ -418,7 +628,11 @@ def main() -> int:
     say("Stalno praćenje je pokrenuto.")
     threading.Thread(target=watchdog, daemon=True).start()
     reader = Reader(args.show)
-    loop = Loop(reader, m.load_config().get("ntfy_topic"))
+    commands = cmd.command_topic()
+    loop = Loop(reader, m.load_config().get("ntfy_topic"), commands)
+    listener = cmd.Listener(commands)
+    loop.inbox = listener.inbox
+    listener.start()
     end = time.monotonic() + args.minuta * 60 if args.minuta else float("inf")
     awake = float("-inf")
     try:
