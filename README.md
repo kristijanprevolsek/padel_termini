@@ -66,7 +66,7 @@ aplikaciji (ili na webu, uz prijavu). Ostali termini (vikend) dolaze u jednoj ob
 „– ostali” kao popis, s jednim gumbom „Otvori klub” (klub u Playtomicu). Dodir same
 obavijesti otvara aplikaciju ntfy.
 
-## 4. Automatsko praćenje
+## 4. Automatsko praćenje zakazanim zadacima (stariji način)
 
 Program pamti što ti je već javio (`stanje.json`) i šalje obavijest **samo za nove slobodne
 termine**: kad se otvori novi dan ili kad netko otkaže. Svaka provjera gleda sve dane od danas
@@ -113,22 +113,30 @@ Get-ScheduledTaskInfo "Padel provjera" | Select LastRunTime, LastTaskResult, Nex
 - Brisanje: `Unregister-ScheduledTask "Padel provjera" -Confirm:$false`
 - Da ti opet javi sve trenutne termine, obriši `stanje.json`.
 
-## 5. Prioritetni dani – aplikacija „Padel prioriteti”
+## 5. Stalno praćenje i prioritetni dani (preporučeno)
 
-Za dane koji su ti posebno važni otvori **`prioriteti.pyw`** (dvoklik; za prečac na desktopu:
-desni klik → *Send to* → *Desktop*). U prozoru:
+`padel_stalno.py` je jedan program koji zamjenjuje zadatke iz poglavlja 4. Drži Edge otvoren
+izvan ekrana i provjerava od 7 do 23 h:
 
-- **Dodaj** dan (sljedeća 3 tjedna) i raspon početka termina, npr. pet 18.12., 18:00–21:00.
-  Isti dan dodan ponovno zamjenjuje stari raspon.
-- **Obriši odabrano** – makni dan s popisa. Prošli dani se brišu sami.
-- **Postavi / obnovi automatsku provjeru** – jednom klikne postavi zadatak „Padel prioritet”
-  koji svake **2 minute** provjerava sve dane s popisa (prazan popis = odmah završi, bez preglednika).
-- **Provjeri sad** – pokreni provjeru odmah; rezultat se za minutu-dvije pojavi u donjem dijelu prozora.
+| Kada | Koliko često |
+|---|---|
+| postoji prioritetni dan (unutar 7 dana) | svake minute |
+| ostali dani, pon–pet / vikend | svake 3 / 5 minuta |
+| 8:00–8:05, dok se ne pojavi novi dan | svakih 20 s |
 
-Za prioritetne dane stiže **hitna obavijest** (🚨, prolazi i kroz „ne ometaj”) s gumbom za
-plaćanje svakog slobodnog terena; termin koji se oslobodi nakon 30 min javlja ponovno.
-Dan dalje od 7 dana čeka dok ga Playtomic ne otvori. Popis je u `prioriteti.json`,
-a zapis u `zapis_prioritet.txt`.
+**Proba** (u folderu projekta): `python padel_stalno.py --minuta 5`
+
+**Uključivanje:** dvoklik na `prioriteti.pyw` → **Uključi stalno praćenje**. Postavi zadatak
+„Padel stalno” i isključi (ne briše) stare. **Vrati stare zadatke** vraća sve kako je bilo.
+U istom prozoru dodaješ i brišeš prioritetne dane te pokrećeš provjeru odmah.
+
+- Prioritetni termini stižu kao hitna obavijest (🚨) s gumbom za svaki teren.
+- Obavijest navodi kad je termin prvi put viđen.
+- Udarni termin koji nestane pa se vrati nakon 30 min opet se javlja (vikend: nakon 3 h).
+- Dok je laptop na punjaču, program mu ne da da zaspi. Zaklapanje ovisi o postavkama Windowsa.
+- Ako Playtomic odbija provjere (403/429), program uspori na 5–30 min i javi ti.
+- Ako se zaglavi, sam se ugasi, a zadatak ga pokrene za najviše 5 minuta.
+- Zapis je u `zapis_stalno.txt`, popis prioriteta u `prioriteti.json`.
 
 ## 6. Alarm kad provjere stanu
 

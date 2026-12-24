@@ -365,10 +365,12 @@ def is_prime(s: Slot) -> bool:
     return s.start_utc.astimezone(TZ).weekday() < 5 and WORKDAY[0] <= s.start <= WORKDAY[1]
 
 
-def notify_slots(topic: str | None, title: str, slots: list[Slot], priority: bool = False) -> None:
+def notify_slots(topic: str | None, title: str, slots: list[Slot], priority: bool = False,
+                 note: str = "") -> None:
     """Udarni termini po 3 u obavijesti (ntfy dopušta 3 gumba), svaki s gumbom za plaćanje tog
     terena; ostali (vikend) u jednoj obavijesti samo kao popis, bez gumba."""
     slots = sorted(slots, key=lambda s: (s.start_utc, s.court))
+    tail = f"\n{note}" if note else ""
     # prioritetna provjera: svi termini s gumbom i hitnom obavijesti
     prime = slots if priority else [s for s in slots if is_prime(s)]
     other = [] if priority else [s for s in slots if not is_prime(s)]
@@ -390,10 +392,10 @@ def notify_slots(topic: str | None, title: str, slots: list[Slot], priority: boo
             lines.append(f"🔥 {text}")
             buttons.append((label, booking_url(s)))
         suffix = f" ({i}/{len(chunks)})" if len(chunks) > 1 else ""
-        notify(topic, title + suffix, "\n".join(lines), buttons=buttons, urgent=priority)
+        notify(topic, title + suffix, "\n".join(lines) + tail, buttons=buttons, urgent=priority)
     if other:
         club = load_config().get("link", CLUB_LINK)
-        notify(topic, f"{title} – ostali", "\n".join("🎾 " + describe(s)[0] for s in other),
+        notify(topic, f"{title} – ostali", "\n".join("🎾 " + describe(s)[0] for s in other) + tail,
                buttons=[("Otvori klub", club)])
 
 
