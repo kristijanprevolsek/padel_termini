@@ -367,9 +367,11 @@ def is_prime(s: Slot) -> bool:
 
 
 def notify_slots(topic: str | None, title: str, slots: list[Slot], priority: bool = False,
-                 note: str = "") -> None:
+                 note: str = "", send=None, per: int = 3) -> None:
     """Udarni termini po 3 u obavijesti (ntfy dopušta 3 gumba), svaki s gumbom za plaćanje tog
-    terena; ostali (vikend) u jednoj obavijesti samo kao popis, bez gumba."""
+    terena; ostali (vikend) u jednoj obavijesti samo kao popis, bez gumba.
+    send i per mijenjaju način slanja i broj termina po poruci (odgovori u Telegramu)."""
+    send = send or notify
     slots = sorted(slots, key=lambda s: (s.start_utc, s.court))
     tail = f"\n{note}" if note else ""
     # prioritetna provjera: svi termini s gumbom i hitnom obavijesti
@@ -382,7 +384,7 @@ def notify_slots(topic: str | None, title: str, slots: list[Slot], priority: boo
         short = court.replace("Court ", "C")
         return f"{fmt_day(d)} {s.start} – {court}", f"{DAY_NAMES[d.weekday()]} {s.start} {short}"
 
-    chunks = [prime[i:i + 3] for i in range(0, len(prime), 3)]
+    chunks = [prime[i:i + per] for i in range(0, len(prime), per)]
     if len(chunks) > MAX_NOTIFICATIONS:  # previše – ostatak udarnih ide u popis bez gumba
         other = [s for c in chunks[MAX_NOTIFICATIONS:] for s in c] + other
         chunks = chunks[:MAX_NOTIFICATIONS]
@@ -393,11 +395,11 @@ def notify_slots(topic: str | None, title: str, slots: list[Slot], priority: boo
             lines.append(f"🔥 {text}")
             buttons.append((label, booking_url(s)))
         suffix = f" ({i}/{len(chunks)})" if len(chunks) > 1 else ""
-        notify(topic, title + suffix, "\n".join(lines) + tail, buttons=buttons, urgent=priority)
+        send(topic, title + suffix, "\n".join(lines) + tail, buttons=buttons, urgent=priority)
     if other:
         club = load_config().get("link", CLUB_LINK)
-        notify(topic, f"{title} – ostali", "\n".join("🎾 " + describe(s)[0] for s in other) + tail,
-               buttons=[("Otvori klub", club)])
+        send(topic, f"{title} – ostali", "\n".join("🎾 " + describe(s)[0] for s in other) + tail,
+             buttons=[("Otvori klub", club)])
 
 
 # --- praćenje svakih 10 minuta -------------------------------------------------------

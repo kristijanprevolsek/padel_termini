@@ -26,6 +26,7 @@ from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 
 import padel_naredbe as cmd
+import padel_telegram as telegram
 
 HERE = Path(__file__).resolve().parent
 PRIORITY_FILE = HERE / "prioriteti.json"
@@ -424,7 +425,7 @@ class App(tk.Tk):
         self.check_btn.pack(side="left")
         self.log_btn = self.button(row, "Prikaži zapis", self.show_log, "bare")
         self.log_btn.pack(side="left", padx=self.px(6))
-        self.button(row, "Mobitel", self.show_phone, "bare").pack(side="left")
+        self.button(row, "Telegram", self.show_phone, "bare").pack(side="left")
         self.on_btn = self.button(row, "Uključi praćenje", self.switch, "main")
         self.off_btn = self.button(row, "Vrati stare zadatke", self.switch, "bare")
 
@@ -500,38 +501,121 @@ class App(tk.Tk):
         wait()
 
     def show_phone(self) -> None:
-        try:
-            topic = cmd.command_topic()
-        except (OSError, ValueError) as exc:
-            messagebox.showerror("Padel prioriteti", f"postavke.json se ne može pročitati.\n{exc}")
-            return
         win = tk.Toplevel(self, bg=CARD)
-        win.title("Naredbe s mobitela")
+        win.title("Telegram")
         c = tk.Frame(win, bg=CARD)
         c.pack(padx=self.px(18), pady=self.px(16))
-        self.text(c, "U aplikaciji ntfy dodaj ovaj topic i u njega piši naredbe:").pack(fill="x")
+        self._phone_step(win, c)
+
+    def _phone_step(self, win, c, bot: str = "") -> None:
+        """Nacrtaj korak koji odgovara postavkama: upis tokena, slanje koda ili povezano."""
+        if not win.winfo_exists():
+            return
+        try:
+            config = telegram.config()
+        except (OSError, ValueError) as exc:
+            win.destroy()
+            messagebox.showerror("Padel prioriteti", f"postavke.json se ne može pročitati.\n{exc}")
+            return
+        for w in c.winfo_children():
+            w.destroy()
+        if telegram.linked(config):
+            self._phone_linked(win, c)
+        elif config.get("telegram_token") and config.get("telegram_kod"):
+            self._phone_code(win, c, config["telegram_kod"], bot)
+        else:
+            self._phone_token(win, c)
+
+    def _phone_token(self, win, c) -> None:
+        self.text(c, "Poveži Telegram", "head").pack(fill="x")
+        self.text(c, "1.  U Telegramu otvori @BotFather i pošalji mu /newbot.\n"
+                     "2.  Upiši ime bota, pa korisničko ime koje završava na „bot”.\n"
+                     "3.  Token koji ti pošalje zalijepi ovdje:",
+                  justify="left").pack(fill="x", pady=self.px(8))
         row = tk.Frame(c, bg=CARD)
-        row.pack(fill="x", pady=self.px(8))
-        box = tk.Entry(row, font=self.f["strong"], fg=INK, width=36, relief="flat", readonlybackground=PAGE)
-        box.insert(0, topic)
-        box.config(state="readonly")
+        row.pack(fill="x")
+        box = tk.Entry(row, font=self.f["body"], fg=INK, bg=PAGE, width=44, relief="flat", show="•",
+                       highlightthickness=self.px(1), highlightbackground=LINE, highlightcolor=COURT)
         box.pack(side="left", ipady=self.px(6), fill="x", expand=True)
+        box.focus_set()
+        note = self.text(c, "Token je kao lozinka bota. Nemoj ga nikome slati.", "small", MUTED)
 
-        def copy() -> None:
-            self.clipboard_clear()
-            self.clipboard_append(topic)
-            btn.config(text="Kopirano")
+        def link() -> None:
+            token, done = box.get().strip(), []
+            if not re.fullmatch(r"\d+:[\w-]{30,}", token):
+                note.config(text="To ne izgleda kao token. Kopiraj cijeli redak iz BotFathera.", fg=RED)
+                return
+            btn.config(state="disabled", text="Provjeravam…")
 
-        btn = self.button(row, "Kopiraj", copy)
+            def work() -> None:
+                try:
+                    done.append((telegram.start_linking(token)[0], ""))
+                except Exception as exc:
+                    done.append(("", str(exc)))
+
+            def wait() -> None:
+                if not win.winfo_exists():
+                    return
+                if not done:
+                    self.after(150, wait)
+                elif done[0][1]:
+                    btn.config(state="normal", text="Poveži")
+                    note.config(text=f"Nije uspjelo. {done[0][1]}", fg=RED)
+                else:
+                    self._phone_step(win, c, done[0][0])
+
+            threading.Thread(target=work, daemon=True).start()
+            wait()
+
+        btn = self.button(row, "Poveži", link, "main")
         btn.pack(side="left", padx=(self.px(8), 0))
-        self.text(c, "Ne dijeli ga: tko ga zna, može ti mijenjati prioritete i pauzu.", "small",
-                  MUTED).pack(fill="x")
+        note.pack(fill="x", pady=(self.px(8), 0))
+
+    def _phone_code(self, win, c, code: str, bot: str) -> None:
+        self.text(c, "Pošalji botu ovaj kod", "head").pack(fill="x")
+        self.text(c, f"Na mobitelu otvori razgovor s @{bot}," if bot else "Na mobitelu otvori razgovor sa svojim botom,",
+                  ).pack(fill="x", pady=(self.px(8), 0))
+        self.text(c, "dodirni Start i pošalji mu:").pack(fill="x")
+        self.text(c, code, "title", COURT).pack(fill="x", pady=self.px(8))
+        note = self.text(c, "", "small", MUTED)
+        note.pack(fill="x")
+        self.button(c, "Odustani", lambda: self._unlink(win, c), "bare").pack(anchor="w", pady=(self.px(8), 0))
+
+        def wait() -> None:
+            if not win.winfo_exists() or not note.winfo_exists():
+                return
+            try:
+                if telegram.linked(telegram.config()):
+                    self._phone_step(win, c)
+                    return
+            except (OSError, ValueError):
+                pass
+            note.config(text="Čekam kod…" if self.alive else
+                        "Prvo klikni „Uključi praćenje” u glavnom prozoru, bez njega se kod ne može primiti.",
+                        fg=MUTED if self.alive else RED)
+            self.after(1500, wait)
+
+        wait()
+
+    def _phone_linked(self, win, c) -> None:
+        self.text(c, "Telegram je povezan", "head").pack(fill="x")
+        self.text(c, "Botu šalješ naredbe, a obavijesti o terminima i dalje stižu u ntfy.").pack(
+            fill="x", pady=(self.px(8), 0))
         for line in cmd.HELP.splitlines():
             what, _, why = line.partition(" – ")
             r = tk.Frame(c, bg=CARD)
             r.pack(fill="x", pady=(self.px(6), 0))
             self.text(r, what, "strong", width=25).pack(side="left")
             self.text(r, why, fg=MUTED).pack(side="left")
+        self.button(c, "Odspoji Telegram", lambda: self._unlink(win, c), "bare").pack(
+            anchor="w", pady=(self.px(10), 0))
+
+    def _unlink(self, win, c) -> None:
+        try:
+            telegram.update_config(telegram_token=None, telegram_chat=None, telegram_kod=None)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Padel prioriteti", f"Postavke nisu spremljene.\n{exc}")
+        self._phone_step(win, c)
 
     def show_log(self) -> None:
         win = tk.Toplevel(self, bg=CARD)

@@ -44,6 +44,7 @@ from urllib.parse import parse_qs, urlparse
 
 import padel_naredbe as cmd
 import padel_obavijest as m
+import padel_telegram as telegram
 
 PRIORITY_EVERY = 60          # s između provjera kad postoji prioritetni dan
 WEEKDAY_EVERY = 3 * 60       # s između provjera svih dana, radnim danom
@@ -453,9 +454,17 @@ class Loop:
             self.error_sent = True
 
     # --- naredbe s mobitela --------------------------------------------------------------
+    def _send(self, topic, title: str, text: str, buttons=None, **_) -> None:
+        """Odgovor na naredbu ide tamo odakle je i stigla: u Telegram ili na ntfy topic."""
+        config = m.load_config()
+        if telegram.linked(config):
+            telegram.send(config, title, text, buttons)
+        else:
+            m.notify(topic, title, text, buttons=buttons)
+
     def _reply(self, title: str, text: str) -> None:
         try:
-            m.notify(self.commands, title, text)
+            self._send(self.commands, title, text)
         except Exception as exc:
             say(f"Odgovor na naredbu nije poslan: {type(exc).__name__}")
 
@@ -473,7 +482,8 @@ class Loop:
             self._reply("Slobodno", f"Nema slobodnih termina u tvojim rasponima.\n{when}")
             return
         try:
-            m.notify_slots(self.commands, "Slobodno", slots, note=when)
+            m.notify_slots(self.commands, "Slobodno", slots, note=when, send=self._send,
+                           per=8 if telegram.linked(m.load_config()) else 3)
         except Exception as exc:
             say(f"Odgovor na naredbu nije poslan: {type(exc).__name__}")
 
@@ -589,6 +599,33 @@ class Loop:
             self.check(what, now)
 
 
+class Phone:
+    """Naredbe sluša u Telegramu ako je u postavkama token, inače na ntfy topicu."""
+
+    def __init__(self, loop: Loop) -> None:
+        self.loop, self.token, self.listener, self.problem = loop, "", None, ""
+
+    def refresh(self) -> None:
+        config = m.load_config()
+        token = config.get("telegram_token")
+        if token != self.token:
+            if isinstance(self.listener, telegram.Listener):
+                self.listener.stopped = True
+            self.token = token
+            if token:
+                self.listener = telegram.Listener(token)
+            elif not isinstance(self.listener, cmd.Listener):
+                self.loop.commands = cmd.command_topic()
+                self.listener = cmd.Listener(self.loop.commands)
+            self.loop.inbox = self.listener.inbox
+            self.listener.start()
+        problem = getattr(self.listener, "problem", "")
+        if problem != self.problem:
+            self.problem = problem
+            if problem:
+                say(f"Naredbe s mobitela: {problem}")
+
+
 def single_instance() -> socket.socket | None:
     s = socket.socket()
     if sys.platform == "win32":
@@ -628,11 +665,9 @@ def main() -> int:
     say("Stalno praćenje je pokrenuto.")
     threading.Thread(target=watchdog, daemon=True).start()
     reader = Reader(args.show)
-    commands = cmd.command_topic()
-    loop = Loop(reader, m.load_config().get("ntfy_topic"), commands)
-    listener = cmd.Listener(commands)
-    loop.inbox = listener.inbox
-    listener.start()
+    loop = Loop(reader, m.load_config().get("ntfy_topic"))
+    phone = Phone(loop)
+    ticks = 0
     end = time.monotonic() + args.minuta * 60 if args.minuta else float("inf")
     awake = float("-inf")
     try:
@@ -645,6 +680,9 @@ def main() -> int:
                     sys.stdout.close()
                     open_log()
             try:
+                if ticks % 5 == 0:
+                    phone.refresh()
+                ticks += 1
                 loop.tick()
             except Exception as exc:  # npr. OneDrive nakratko zaključa datoteku
                 say(f"Neočekivana greška: {type(exc).__name__}: {exc}")

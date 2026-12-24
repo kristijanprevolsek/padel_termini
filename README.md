@@ -145,13 +145,19 @@ U prozoru odaberi dan i raspon te uključi **Ponavljaj svaki tjedan**, ili s mob
 `prati svaki pon 20-21:30`. Ostaje na popisu dok ga ne makneš. Ako za neki datum dodaš i
 zaseban prioritet, za taj datum vrijedi njegov raspon.
 
-### Naredbe s mobitela
+### Naredbe s mobitela (Telegram)
 
-U prozoru klikni **Mobitel**, kopiraj topic i dodaj ga u aplikaciju ntfy. U njega piši:
-`slobodno`, `prati pet 18-21`, `prati 18.1. 18-21`, `prati svaki pon 20-21:30`, `makni pet`,
-`makni svaki pon`, `pauza do 10.1.`, `nastavi`, `status`. Bilo što drugo vrati popis naredbi.
-Radi samo dok je uključeno stalno praćenje i laptop budan; naredbe poslane u međuvremenu
-izvrše se kad se probudi (ntfy ih čuva oko 12 sati). Topic nemoj dijeliti.
+Obavijesti o terminima stižu u ntfy, a naredbe šalješ svom Telegram botu:
+
+1. U Telegramu otvori **@BotFather**, pošalji `/newbot` i upiši ime i korisničko ime bota.
+2. U prozoru „Padel prioriteti” klikni **Telegram** i zalijepi token koji si dobio.
+3. Botu pošalji kod iz prozora (praćenje mora biti uključeno).
+
+Naredbe: `slobodno`, `prati pet 18-21`, `prati 18.1. 18-21`, `prati svaki pon 20-21:30`,
+`makni pet`, `makni svaki pon`, `pauza do 10.1.`, `nastavi`, `status`. Bilo što drugo vrati popis.
+Bot sluša samo tvoj razgovor. Rade dok je uključeno stalno praćenje i laptop budan; poslane u
+međuvremenu izvrše se kad se probudi (Telegram ih čuva 24 sata). Token je u `postavke.json`,
+ne dijeli ga. Bez Telegrama iste naredbe rade na ntfy topicu `ntfy_naredbe` iz iste datoteke.
 
 Kad javljeni udarni ili prioritetni termin više nije slobodan u dvije provjere zaredom, stigne
 tiha obavijest. Ako se opet oslobodi, javlja se kao nov.

@@ -94,7 +94,7 @@ def find_weekday(text: str) -> int | None:
 
 
 def parse(message: str, today: date) -> Command:
-    text = plain(message)
+    text = plain(message).removeprefix("/")  # u Telegramu i /slobodno
     word, _, rest = text.partition(" ")
     try:
         if word in ("slobodno", "termini", "status", "nastavi"):
