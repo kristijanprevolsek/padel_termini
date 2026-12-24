@@ -97,8 +97,8 @@ $t2 = New-ScheduledTaskTrigger -Daily -At 07:58
 Register-ScheduledTask -TaskName "Padel obavijest" -Action $a2 -Trigger $t2 -Settings $set -Force
 ```
 
-`-Force` zamjenjuje postojeće zadatke istog imena. Zadaci rade i na bateriji i bude računalo
-iz sleepa. Dvije provjere se nikad ne pokreću istovremeno, a preglednik se otvara izvan ekrana.
+`-Force` zamjenjuje postojeće zadatke istog imena. Zadaci rade i na bateriji, ali laptop ne bude
+pouzdano iz sleepa (vidi poglavlje 6). Dvije provjere se nikad ne pokreću istovremeno, a preglednik se otvara izvan ekrana.
 
 Test:
 
@@ -108,8 +108,7 @@ Start-Sleep 60; Get-Content zapis.txt -Tail 15 -Encoding utf8
 Get-ScheduledTaskInfo "Padel provjera" | Select LastRunTime, LastTaskResult, NextRunTime
 ```
 
-- **Računalo mora biti upaljeno i ti prijavljen** (zaključan ekran je u redu). U *Task Scheduler*
-  → zadatak → *Properties* → *Conditions* možeš uključiti **„Wake the computer to run this task”**.
+- **Računalo mora biti upaljeno i ti prijavljen** (zaključan ekran je u redu). Iz sleepa se ne budi pouzdano, vidi poglavlje 6.
 - Ručno pokretanje: `Start-ScheduledTask "Padel provjera"`
 - Brisanje: `Unregister-ScheduledTask "Padel provjera" -Confirm:$false`
 - Da ti opet javi sve trenutne termine, obriši `stanje.json`.
@@ -130,6 +129,21 @@ Za prioritetne dane stiže **hitna obavijest** (🚨, prolazi i kroz „ne ometa
 plaćanje svakog slobodnog terena; termin koji se oslobodi nakon 30 min javlja ponovno.
 Dan dalje od 7 dana čeka dok ga Playtomic ne otvori. Popis je u `prioriteti.json`,
 a zapis u `zapis_prioritet.txt`.
+
+## 6. Alarm kad provjere stanu
+
+Laptop koji spava ne može javiti da spava, pa to radi besplatni servis healthchecks.io:
+
+1. Na <https://healthchecks.io> napravi račun i novi *check*.
+2. Raspored: *Cron*, izraz `*/15 7-22 * * *`, zona `Europe/Zagreb`, *Grace Time* 20 minuta.
+3. Pod *Integrations* uključi način obavještavanja (npr. e-mail ili ntfy).
+4. *Ping URL* upiši u `postavke.json`:
+   `{ "ntfy_topic": "...", "alarm_url": "https://hc-ping.com/..." }`
+
+Program se javlja nakon svake uspješne redovne provjere.
+
+**Sleep:** zadaci koji se ponavljaju svakih nekoliko minuta ne bude laptop pouzdano. Laptop drži
+na punjaču i isključi sleep na punjaču: `powercfg /change standby-timeout-ac 0`.
 
 ## Postavke
 

@@ -439,6 +439,18 @@ def is_network_error(exc: Exception) -> bool:
     return "net::ERR_" in str(exc) or isinstance(exc, requests.RequestException)
 
 
+def ping_alarm() -> None:
+    """Javi vanjskom servisu (healthchecks.io) da provjera radi; kad javljanja stanu, on šalje
+    alarm. Adresa je u postavke.json pod "alarm_url"; bez nje se ništa ne šalje."""
+    url = load_config().get("alarm_url")
+    if not url:
+        return
+    try:
+        requests.get(url, timeout=10).raise_for_status()
+    except requests.RequestException as exc:
+        print(f"Alarm servis nije dostupan: {type(exc).__name__}")
+
+
 def record_failure(topic: str | None, state: dict, message: str) -> None:
     """Grešku javi tek kad se ponovi FAIL_NOTIFY_AFTER puta zaredom (jednom, dok ne proradi)."""
     state["failures"] = state.get("failures", 0) + 1
@@ -605,6 +617,8 @@ def _watch(args, topic: str | None) -> int:
     state.pop("last_error_notified", None)
     state["failures"] = 0
     save_state(state)
+    if not priority and sent:  # prioritetna ne smije prikriti da je redovna stala
+        ping_alarm()
     return 0
 
 
