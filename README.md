@@ -126,9 +126,10 @@ izvan ekrana i provjerava od 7 do 23 h:
 
 **Proba** (u folderu projekta): `python padel_stalno.py --minuta 5`
 
-**Uključivanje:** dvoklik na `prioriteti.pyw` → **Uključi stalno praćenje**. Postavi zadatak
+**Uključivanje:** dvoklik na `prioriteti.pyw` → **Uključi praćenje**. Postavi zadatak
 „Padel stalno” i isključi (ne briše) stare. **Vrati stare zadatke** vraća sve kako je bilo.
-U istom prozoru dodaješ i brišeš prioritetne dane te pokrećeš provjeru odmah.
+U istom prozoru u kalendaru biraš prioritetne
+dane (žuti su već na popisu), a na vrhu vidiš radi li praćenje i kad je bila zadnja provjera.
 
 - Prioritetni termini stižu kao hitna obavijest (🚨) s gumbom za svaki teren.
 - Obavijest navodi kad je termin prvi put viđen.

@@ -1,7 +1,7 @@
 """Padel prioriteti – prozor za uređivanje prioritetnih dana.
 
 Dvoklik na ovu datoteku otvara prozor u kojem:
-  * dodaješ dan i raspon početka termina koji te posebno zanima,
+  * u kalendaru odabereš dan i raspon početka termina koji te posebno zanima,
   * brišeš dane koji ti više ne trebaju (prošli se brišu sami),
   * jednim klikom uključiš stalno praćenje (padel_stalno.py) ili se vratiš na stare zadatke,
   * pokreneš provjeru odmah i vidiš zadnje zapise.
@@ -11,13 +11,18 @@ Popis se sprema u prioriteti.json; stalni program ga čita svake sekunde.
 
 from __future__ import annotations
 
+import ctypes
 import json
+import re
 import socket
 import subprocess
 import sys
+import threading
+import time
 import tkinter as tk
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 
 HERE = Path(__file__).resolve().parent
@@ -49,7 +54,8 @@ def load() -> list[dict]:
     except (OSError, ValueError):
         return []
     today = date.today().isoformat()
-    return sorted((i for i in items if i.get("datum", "") >= today), key=lambda i: i["datum"])
+    items = [i for i in items if {"datum", "od", "do"} <= set(i)]
+    return sorted((i for i in items if i["datum"] >= today), key=lambda i: i["datum"])
 
 
 def save(items: list[dict]) -> None:
@@ -106,127 +112,371 @@ def running() -> bool:
         return False
 
 
+# --- izgled -------------------------------------------------------------------------------
+COURT = "#1B4FA0"      # plava podloge terena
+COURT_DARK = "#143C7B"
+BALL = "#D9F04A"       # žuta loptice: samo za ono što je aktivno
+INK = "#1C2738"
+MUTED = "#5F6B7D"
+LINE = "#D8DEE8"
+PAGE = "#EEF2F7"
+CARD = "#FFFFFF"
+SOFT = "#E3EBF7"
+RED = "#B3261E"
+OPEN_DAYS = 7          # Playtomic otvara termine ovoliko dana unaprijed
+PRESETS = [("17:00", "21:00"), ("18:00", "21:00"), ("19:00", "20:30"), ("09:00", "12:00")]
+
+
+def sharp_text() -> None:
+    """Bez ovoga Windows na većem mjerilu razvuče i zamuti prozor."""
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except (AttributeError, OSError):
+            pass
+
+
+def log_tail(size: int = 12_000) -> list[str]:
+    try:
+        with open(LOG_FILE, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - size))
+            return f.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+
+def summary(lines: list[str]) -> tuple[str, bool]:
+    """Zadnja provjera običnim riječima; drugo polje je True kad nešto nije u redu."""
+    today = date.today().isoformat()
+    for line in reversed(lines):
+        m = re.match(r"(\d{4}-\d\d-\d\d) (\d\d:\d\d):\d\d  (.*)", line)
+        if not m:
+            continue
+        when = m[2] if m[1] == today else f"{fmt(date.fromisoformat(m[1]))} u {m[2]}"
+        ok = re.match(r"(?:sve|prioritet): .*slobodno (\d+), novo (\d+)", m[3])
+        if ok:
+            free = "nema slobodnih termina" if ok[1] == "0" else f"slobodnih termina: {ok[1]}"
+            return f"Zadnja provjera {when}, {free}", False
+        if "nije uspjela" in m[3]:
+            return f"Provjera {when} nije uspjela, program pokušava ponovno", True
+        if "odbija provjere" in m[3]:
+            return f"Playtomic od {when} odbija provjere, program je usporio", True
+    return "Još nema nijedne provjere", False
+
+
 class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("Padel prioriteti")
-        self.geometry("740x580")
-        self.minsize(740, 500)
-        pad = {"padx": 8, "pady": 4}
-
-        add = ttk.LabelFrame(self, text="Dodaj prioritetni dan")
-        add.pack(fill="x", **pad)
-        today = date.today()
-        self.day_values = {fmt(today + timedelta(days=i)): today + timedelta(days=i) for i in range(21)}
-        ttk.Label(add, text="Dan:").grid(row=0, column=0, sticky="w", **pad)
-        self.day = ttk.Combobox(add, values=list(self.day_values), state="readonly", width=18)
-        self.day.current(min(7, len(self.day_values) - 1))
-        self.day.grid(row=0, column=1, **pad)
-        ttk.Label(add, text="Početak od:").grid(row=0, column=2, sticky="w", **pad)
-        self.t_from = ttk.Combobox(add, values=TIMES, state="readonly", width=6)
-        self.t_from.set("18:00")
-        self.t_from.grid(row=0, column=3, **pad)
-        ttk.Label(add, text="do:").grid(row=0, column=4, sticky="w", **pad)
-        self.t_to = ttk.Combobox(add, values=TIMES, state="readonly", width=6)
-        self.t_to.set("21:00")
-        self.t_to.grid(row=0, column=5, **pad)
-        ttk.Button(add, text="Dodaj", command=self.add).grid(row=0, column=6, **pad)
-        ttk.Label(add, text="Playtomic otvara termine 7 dana unaprijed; dalji dan čeka dok se ne otvori.",
-                  foreground="gray").grid(row=1, column=0, columnspan=7, sticky="w", padx=8)
-
-        lst = ttk.LabelFrame(self, text="Prioritetni dani (provjera svake minute, hitna obavijest)")
-        lst.pack(fill="both", expand=True, **pad)
-        self.tree = ttk.Treeview(lst, columns=("dan", "od", "do"), show="headings", height=6)
-        for col, text, w in (("dan", "Dan", 220), ("od", "Početak od", 120), ("do", "do", 120)):
-            self.tree.heading(col, text=text)
-            self.tree.column(col, width=w, anchor="w")
-        self.tree.pack(fill="both", expand=True, padx=8, pady=4)
-        ttk.Button(lst, text="Obriši odabrano", command=self.delete).pack(anchor="e", padx=8, pady=4)
-
-        run = ttk.LabelFrame(self, text="Stalno praćenje")
-        run.pack(fill="x", **pad)
-        self.status = ttk.Label(run, text="…")
-        self.status.grid(row=0, column=0, columnspan=3, sticky="w", **pad)
-        ttk.Button(run, text="Uključi stalno praćenje",
-                   command=self.enable).grid(row=1, column=0, **pad)
-        ttk.Button(run, text="Provjeri sad", command=self.run_now).grid(row=1, column=1, **pad)
-        ttk.Button(run, text="Vrati stare zadatke", command=self.restore).grid(row=1, column=2, **pad)
-
-        logf = ttk.LabelFrame(self, text="Zadnje provjere (zapis_stalno.txt)")
-        logf.pack(fill="both", expand=True, **pad)
-        self.log = tk.Text(logf, height=9, wrap="none", font=("Consolas", 9))
-        self.log.pack(fill="both", expand=True, padx=8, pady=4)
+        self.configure(bg=PAGE)
+        self.k = max(1.0, self.winfo_fpixels("1i") / 96)
+        family = "Segoe UI" if "Segoe UI" in tkfont.families() else "Inter"
+        self.f = {name: tkfont.Font(family=family, size=size, weight=weight) for name, size, weight in (
+            ("title", 16, "bold"), ("head", 11, "bold"), ("body", 10, "normal"),
+            ("strong", 10, "bold"), ("small", 9, "normal"))}
+        self.geometry(f"{self.px(560)}x{self.px(700)}")
+        self.minsize(self.px(520), self.px(620))
+        self._style()
 
         self.items = load()
-        save(self.items)  # makni prošle dane
-        self.refresh_list()
-        self.refresh_log()
-        self.after(300, self.refresh_status)
+        self.selected = date.today() + timedelta(days=OPEN_DAYS)
+        self.alive: bool | None = None
+        self.busy = False
 
-    # --- popis -----------------------------------------------------------------------
-    def refresh_list(self) -> None:
-        self.tree.delete(*self.tree.get_children())
-        for i in self.items:
-            self.tree.insert("", "end", iid=i["datum"],
-                             values=(fmt(date.fromisoformat(i["datum"])), i["od"], i["do"]))
+        self._header()
+        body = tk.Frame(self, bg=PAGE)
+        body.pack(fill="both", expand=True, padx=self.px(16), pady=self.px(14))
+        self._picker(body)
+        self._list(body)
+        self._footer(body)
+
+        self.pick(self.selected)
+        self.refresh_list()
+        threading.Thread(target=self._poll, daemon=True).start()
+        self.refresh_status()
+
+    # --- pomoćno ---------------------------------------------------------------------
+    def px(self, n: float) -> int:
+        return round(n * self.k)
+
+    def _style(self) -> None:
+        st = ttk.Style(self)
+        st.theme_use("clam")
+        st.configure("TCombobox", fieldbackground=CARD, background=CARD, foreground=INK,
+                     bordercolor=LINE, lightcolor=CARD, darkcolor=CARD, arrowcolor=COURT,
+                     padding=self.px(5))
+        st.map("TCombobox", fieldbackground=[("readonly", CARD)], foreground=[("readonly", INK)],
+               selectbackground=[("readonly", CARD)], selectforeground=[("readonly", INK)],
+               bordercolor=[("focus", COURT)])
+        self.option_add("*TCombobox*Listbox.font", self.f["body"])
+        self.option_add("*TCombobox*Listbox.selectBackground", COURT)
+
+    def text(self, parent, text="", font="body", fg=INK, **kw) -> tk.Label:
+        return tk.Label(parent, text=text, font=self.f[font], fg=fg, bg=parent["bg"], anchor="w", **kw)
+
+    def button(self, parent, text, command, kind="quiet") -> tk.Button:
+        bg, fg, over = {"main": (COURT, "white", COURT_DARK), "quiet": (SOFT, COURT_DARK, "#D2DFF2"),
+                        "bare": (parent["bg"], MUTED, SOFT)}[kind]
+        b = tk.Button(parent, text=text, command=command, bg=bg, fg=fg, activebackground=over,
+                      activeforeground=fg, font=self.f["strong" if kind == "main" else "body"],
+                      relief="flat", bd=0, cursor="hand2", padx=self.px(12), pady=self.px(6),
+                      highlightthickness=self.px(2), highlightbackground=parent["bg"],
+                      highlightcolor=COURT_DARK, disabledforeground=MUTED)
+        b.bind("<Enter>", lambda _: b["state"] == "normal" and b.config(bg=over))
+        b.bind("<Leave>", lambda _: b.config(bg=bg))
+        return b
+
+    def card(self, parent, **pack) -> tk.Frame:
+        outer = tk.Frame(parent, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        outer.pack(fill="x", **pack)
+        inner = tk.Frame(outer, bg=CARD)
+        inner.pack(fill="both", expand=True, padx=self.px(14), pady=self.px(12))
+        return inner
+
+    # --- zaglavlje: radi li program -----------------------------------------------------
+    def _header(self) -> None:
+        top = tk.Frame(self, bg=COURT)
+        top.pack(fill="x")
+        row = tk.Frame(top, bg=COURT)
+        row.pack(fill="x", padx=self.px(18), pady=(self.px(14), 0))
+        self.text(row, "Padel prioriteti", "title", "white").pack(side="left")
+        d = self.px(12)
+        self.dot = tk.Canvas(row, width=d, height=d, bg=COURT, highlightthickness=0)
+        self.dot_id = self.dot.create_oval(1, 1, d - 1, d - 1, fill=COURT, outline="white")
+        self.state = self.text(row, "Provjeravam…", "strong", "white")
+        self.state.pack(side="right")
+        self.dot.pack(side="right", padx=self.px(8))
+        self.last = self.text(top, "", "body", "#DCE7F8")
+        self.last.pack(fill="x", padx=self.px(18), pady=(self.px(2), self.px(14)))
+
+    # --- kalendar i raspon --------------------------------------------------------------
+    def _picker(self, parent) -> None:
+        c = self.card(parent)
+        self.text(c, "Odaberi dan", "head").pack(fill="x")
+        grid = tk.Frame(c, bg=CARD)
+        grid.pack(fill="x", pady=(self.px(8), self.px(10)))
+        today = date.today()
+        monday = today - timedelta(days=today.weekday())
+        self.cells: dict[date, tk.Button] = {}
+        for col, name in enumerate(DAY_NAMES):
+            grid.columnconfigure(col, weight=1, uniform="dan")
+            tk.Label(grid, text=name, font=self.f["small"], fg=MUTED, bg=CARD).grid(row=0, column=col)
+        for i in range(21):
+            d = monday + timedelta(days=i)
+            if d < today:
+                continue
+            b = tk.Button(grid, text=f"{d.day}.{d.month}.", command=lambda d=d: self.pick(d),
+                          font=self.f["body"], relief="flat", bd=0, cursor="hand2",
+                          pady=self.px(5), highlightthickness=self.px(2), highlightcolor=COURT_DARK)
+            b.grid(row=1 + i // 7, column=i % 7, sticky="ew", padx=self.px(2), pady=self.px(2))
+            self.cells[d] = b
+
+        row = tk.Frame(c, bg=CARD)
+        row.pack(fill="x")
+        self.text(row, "Početak termina od").pack(side="left")
+        self.t_from = self._time(row, "18:00")
+        self.text(row, "do").pack(side="left")
+        self.t_to = self._time(row, "21:00")
+        self.save_btn = self.button(row, "Dodaj", self.add, "main")
+        self.save_btn.pack(side="right")
+
+        quick = tk.Frame(c, bg=CARD)
+        quick.pack(fill="x", pady=(self.px(8), 0))
+        for a, b in PRESETS:
+            self.button(quick, f"{a}–{b}", lambda a=a, b=b: self.set_range(a, b)).pack(
+                side="left", padx=(0, self.px(6)))
+        self.hint = self.text(c, "", "small", MUTED)
+        self.hint.pack(fill="x", pady=(self.px(8), 0))
+
+    def _time(self, parent, value: str) -> ttk.Combobox:
+        box = ttk.Combobox(parent, values=TIMES, state="readonly", width=6, font=self.f["body"])
+        box.set(value)
+        box.pack(side="left", padx=self.px(8))
+        box.bind("<<ComboboxSelected>>", lambda _: box.selection_clear())
+        return box
+
+    def set_range(self, a: str, b: str) -> None:
+        self.t_from.set(a)
+        self.t_to.set(b)
+
+    def pick(self, d: date) -> None:
+        self.selected = d
+        chosen = {i["datum"]: i for i in self.items}
+        for day, b in self.cells.items():
+            on, has = day == d, day.isoformat() in chosen
+            bg, fg = (COURT, "white") if on else (BALL, INK) if has else (PAGE, INK)
+            b.config(bg=bg, fg=fg, activebackground=COURT_DARK if on else SOFT,
+                     activeforeground=fg if on else INK, highlightbackground=CARD,
+                     font=self.f["strong" if on or has else "body"])
+        item = chosen.get(d.isoformat())
+        if item:
+            self.set_range(item["od"], item["do"])
+        self.save_btn.config(text="Spremi promjenu" if item else "Dodaj")
+        opens = d - timedelta(days=OPEN_DAYS)
+        self.hint.config(fg=MUTED, text=(
+            f"{fmt(d)} je već otvoren za rezervacije."
+            if datetime.now() >= datetime(opens.year, opens.month, opens.day, 8)
+            else f"{fmt(d)} Playtomic otvara {'danas' if opens == date.today() else fmt(opens)} u 8:00."))
 
     def add(self) -> None:
-        d = self.day_values[self.day.get()]
-        t_from, t_to = self.t_from.get(), self.t_to.get()
-        if t_from > t_to:
-            messagebox.showwarning("Padel prioriteti", "Početak „od” mora biti prije „do”.")
+        a, b, day = self.t_from.get(), self.t_to.get(), self.selected.isoformat()
+        if a > b:
+            self.hint.config(text="Vrijeme „od” mora biti prije vremena „do”.", fg=RED)
             return
-        self.items = [i for i in self.items if i["datum"] != d.isoformat()]
-        self.items.append({"datum": d.isoformat(), "od": t_from, "do": t_to})
-        save(self.items)
+        self._store([i for i in self.items if i["datum"] != day] + [{"datum": day, "od": a, "do": b}])
+
+    def delete(self, day: str) -> None:
+        self._store([i for i in self.items if i["datum"] != day])
+
+    def _store(self, items: list[dict]) -> None:
+        try:
+            save(items)
+        except OSError as exc:  # npr. OneDrive nakratko zaključa datoteku
+            messagebox.showerror("Padel prioriteti", f"Popis nije spremljen, pokušaj ponovno.\n{exc}")
+            return
         self.items = load()
         self.refresh_list()
+        self.pick(self.selected)
 
-    def delete(self) -> None:
-        sel = set(self.tree.selection())
-        if not sel:
-            return
-        self.items = [i for i in self.items if i["datum"] not in sel]
-        save(self.items)
-        self.refresh_list()
+    # --- popis --------------------------------------------------------------------------
+    def _list(self, parent) -> None:
+        outer = tk.Frame(parent, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        outer.pack(fill="both", expand=True, pady=self.px(12))
+        self.count = self.text(outer, "", "head")
+        self.count.pack(fill="x", padx=self.px(14), pady=(self.px(12), self.px(4)))
+        wrap = tk.Frame(outer, bg=CARD)
+        wrap.pack(fill="both", expand=True, padx=(self.px(14), self.px(4)), pady=(0, self.px(8)))
+        self.canvas = tk.Canvas(wrap, bg=CARD, highlightthickness=0, height=self.px(90))
+        self.bar = ttk.Scrollbar(wrap, command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.bar.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.rows = tk.Frame(self.canvas, bg=CARD)
+        win = self.canvas.create_window(0, 0, window=self.rows, anchor="nw")
+        self.canvas.bind("<Configure>", lambda e: (self.canvas.itemconfig(win, width=e.width), self._scroll()))
+        self.rows.bind("<Configure>", lambda _: self._scroll())
+        self.bind_all("<MouseWheel>", self._wheel)
 
-    # --- provjera ----------------------------------------------------------------------
-    def _switch(self, action, done: str) -> None:
-        self.status.config(text="Samo trenutak…")
-        self.update()
-        err = action()
-        if err:
-            messagebox.showerror("Padel prioriteti", f"Nije uspjelo:\n{err[:800]}")
+    def _fits(self) -> bool:
+        return self.rows.winfo_reqheight() <= self.canvas.winfo_height()
+
+    def _scroll(self) -> None:
+        self.canvas.configure(scrollregion=(0, 0, 0, self.rows.winfo_reqheight()))
+        if self._fits():
+            self.bar.pack_forget()
         else:
-            messagebox.showinfo("Padel prioriteti", done)
+            self.bar.pack(side="right", fill="y")
 
-    def enable(self) -> None:
-        self._switch(enable_continuous, "Stalno praćenje je uključeno, a stari zadaci isključeni.")
+    def _wheel(self, event) -> None:
+        if not self._fits() and str(event.widget).startswith(str(self.canvas)):
+            self.canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
 
-    def restore(self) -> None:
-        self._switch(restore_old, "Stari zadaci opet rade, a stalno praćenje je isključeno.")
+    def refresh_list(self) -> None:
+        for w in self.rows.winfo_children():
+            w.destroy()
+        self.count.config(text=f"Prioritetni dani ({len(self.items)})" if self.items
+                          else "Nema prioritetnih dana")
+        if not self.items:
+            self.text(self.rows, "Odaberi dan u kalendaru i klikni „Dodaj”. Ostali dani i dalje se\n"
+                                 "prate redovno, od 17 do 21 h, a vikendom od 9 do 12 h.",
+                      fg=MUTED, justify="left").pack(fill="x", pady=self.px(4))
+        for i in self.items:
+            d = date.fromisoformat(i["datum"])
+            row = tk.Frame(self.rows, bg=CARD)
+            row.pack(fill="x", pady=self.px(2))
+            waiting = (d - date.today()).days > OPEN_DAYS
+            tk.Frame(row, bg=LINE if waiting else BALL, width=self.px(5)).pack(
+                side="left", fill="y", padx=(0, self.px(10)))
+            self.text(row, fmt(d), "strong", width=15).pack(side="left")
+            self.text(row, f"{i['od']}–{i['do']}").pack(side="left")
+            self.button(row, "Obriši", lambda day=i["datum"]: self.delete(day), "bare").pack(side="right")
+            if waiting:
+                self.text(row, f"od {(d - timedelta(days=OPEN_DAYS)).strftime('%d.%m.')}", "small",
+                          MUTED).pack(side="right", padx=self.px(6))
 
-    def run_now(self) -> None:
-        if not running():
-            messagebox.showinfo("Padel prioriteti", "Prvo klikni „Uključi stalno praćenje”.")
-            return
-        CHECK_NOW.touch()
-        self.status.config(text="Provjera zatražena, rezultat se uskoro pojavi dolje.")
+    # --- upravljanje ----------------------------------------------------------------------
+    def _footer(self, parent) -> None:
+        row = tk.Frame(parent, bg=PAGE)
+        row.pack(fill="x", side="bottom")
+        self.check_btn = self.button(row, "Provjeri sad", self.run_now)
+        self.check_btn.pack(side="left")
+        self.log_btn = self.button(row, "Prikaži zapis", self.show_log, "bare")
+        self.log_btn.pack(side="left", padx=self.px(6))
+        self.on_btn = self.button(row, "Uključi praćenje", self.switch, "main")
+        self.off_btn = self.button(row, "Vrati stare zadatke", self.switch, "bare")
+
+    def _poll(self) -> None:
+        while True:  # izvan glavne niti: Windows na zatvoreni port čeka i do sekunde
+            self.alive = running()
+            time.sleep(3)
 
     def refresh_status(self) -> None:
-        self.status.config(text="Stalno praćenje: " + ("RADI" if running() else "NE RADI"))
-        self.after(10000, self.refresh_status)
+        if not self.busy and self.alive is not None:
+            self.state.config(text="Praćenje radi" if self.alive else "Praćenje ne radi")
+            self.dot.itemconfig(self.dot_id, fill=BALL if self.alive else COURT)
+            show, hide = (self.off_btn, self.on_btn) if self.alive else (self.on_btn, self.off_btn)
+            hide.pack_forget()
+            show.pack(side="right")
+            self.check_btn.config(state="normal" if self.alive else "disabled")
+            text, bad = summary(log_tail())
+            self.last.config(text=text, fg=BALL if bad else "#DCE7F8")
+        self.after(1500, self.refresh_status)
 
-    def refresh_log(self) -> None:
+    def run_now(self) -> None:
         try:
-            lines = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
-        except OSError:
-            lines = ["(još nema zapisa)"]
-        self.log.delete("1.0", "end")
-        self.log.insert("end", "\n".join(lines))
-        self.log.see("end")
-        self.after(5000, self.refresh_log)
+            CHECK_NOW.touch()
+            self.last.config(text="Provjera je zatražena…")
+        except OSError as exc:
+            messagebox.showerror("Padel prioriteti", f"Provjera nije zatražena.\n{exc}")
+
+    def switch(self) -> None:
+        if self.busy or self.alive is None:
+            return
+        if self.alive and not messagebox.askyesno(
+                "Padel prioriteti", "Isključiti stalno praćenje i vratiti stare zadatke?"):
+            return
+        action = restore_old if self.alive else enable_continuous
+        self.busy = True
+        self.state.config(text="Vraćam stare zadatke…" if self.alive else "Uključujem…")
+        for b in (self.on_btn, self.off_btn):
+            b.config(state="disabled")
+        result: list[str] = []
+
+        def work() -> None:
+            try:
+                result.append(action())
+                time.sleep(4)  # program se treba pokrenuti, odnosno ugasiti
+                self.alive = running()
+            except Exception as exc:
+                result.append(str(exc))
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+
+        def wait() -> None:
+            if thread.is_alive():
+                self.after(200, wait)
+                return
+            self.busy = False
+            for b in (self.on_btn, self.off_btn):
+                b.config(state="normal")
+            if result and result[-1]:
+                messagebox.showerror("Padel prioriteti", f"Nije uspjelo:\n{result[-1][:800]}")
+
+        wait()
+
+    def show_log(self) -> None:
+        win = tk.Toplevel(self, bg=CARD)
+        win.title("Zapis provjera")
+        win.geometry(f"{self.px(760)}x{self.px(420)}")
+        box = tk.Text(win, wrap="word", font=self.f["small"], fg=INK, bg=CARD, bd=0,
+                      padx=self.px(12), pady=self.px(10))
+        box.pack(fill="both", expand=True)
+        box.insert("end", "\n".join(log_tail(60_000)) or "Još nema zapisa.")
+        box.config(state="disabled")
+        box.see("end")
 
 
 if __name__ == "__main__":
+    sharp_text()
     App().mainloop()
