@@ -541,7 +541,7 @@ class App(tk.Tk):
         note = self.text(c, "Token je kao lozinka bota. Nemoj ga nikome slati.", "small", MUTED)
 
         def link() -> None:
-            token, done = box.get().strip(), []
+            token, done = re.sub(r"\s+", "", box.get()), []  # pri kopiranju se zna prelomiti
             if not re.fullmatch(r"\d+:[\w-]{30,}", token):
                 note.config(text="To ne izgleda kao token. Kopiraj cijeli redak iz BotFathera.", fg=RED)
                 return
